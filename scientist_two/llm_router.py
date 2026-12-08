@@ -168,7 +168,13 @@ class AutonomousResearchLLMRouter:
 
 
 class OpenAICompatibleLLMRouter:
-    """Optional live LLM router speaking OpenAI-compatible /v1/chat/completions with JSON output."""
+    """Live LLM router speaking OpenAI-compatible /v1/chat/completions with strict provenance & fail-closed fallback.
+
+    Audit fix:
+      - When api_url is configured and allow_fixture_fallback=False (default for live research),
+        provider failure raises RuntimeError instead of silently falling back to the offline fixture generator.
+      - Every call records provenance (provider, model, prompt_hash, mode).
+    """
 
     def __init__(
         self,
@@ -177,17 +183,28 @@ class OpenAICompatibleLLMRouter:
         fast_model: str | None = None,
         coding_model: str | None = None,
         fallback: AutonomousResearchLLMRouter | None = None,
+        allow_fixture_fallback: bool = False,
     ):
-        self.api_url = api_url or os.environ.get("GAIA_LLM_API_URL", "")
-        self.api_key = api_key or os.environ.get("GAIA_LLM_API_KEY", "")
+        self.api_url = api_url if api_url is not None else os.environ.get("GAIA_LLM_API_URL", "")
+        self.api_key = api_key if api_key is not None else os.environ.get("GAIA_LLM_API_KEY", "")
         self.fast_model = fast_model or os.environ.get("GAIA_MODEL_FAST", "gemini-2.5-flash")
         self.coding_model = coding_model or os.environ.get("GAIA_MODEL_CODING", "gemini-2.5-pro")
         self.fallback = fallback or AutonomousResearchLLMRouter()
+        self.allow_fixture_fallback = allow_fixture_fallback
+        self.last_provenance: dict[str, Any] = {}
 
     async def complete_json(
         self, tier: str, role: str, prompt: str, schema: dict[str, Any]
     ) -> tuple[dict[str, Any], float]:
+        prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
         if not self.api_url or not self.api_key:
+            self.last_provenance = {
+                "provider": "offline_fixture_router",
+                "model": f"fixture_{tier}",
+                "role": role,
+                "prompt_hash": prompt_hash,
+                "is_fixture": True,
+            }
             return await self.fallback.complete_json(tier, role, prompt, schema)
 
         import aiohttp
@@ -210,7 +227,10 @@ class OpenAICompatibleLLMRouter:
             async with aiohttp.ClientSession() as session:
                 async with session.post(self.api_url, headers=headers, json=body, timeout=60) as resp:
                     if resp.status != 200:
-                        return await self.fallback.complete_json(tier, role, prompt, schema)
+                        if self.allow_fixture_fallback:
+                            self.last_provenance = {"provider": "fixture_fallback", "model": model, "prompt_hash": prompt_hash, "is_fixture": True}
+                            return await self.fallback.complete_json(tier, role, prompt, schema)
+                        raise RuntimeError(f"LLM_PROVIDER_UNAVAILABLE: HTTP {resp.status} for role={role}")
                     data = await resp.json()
                     text = data["choices"][0]["message"]["content"]
                     parsed = json.loads(text)
@@ -219,6 +239,16 @@ class OpenAICompatibleLLMRouter:
                         usage.get("prompt_tokens", 500) * 1.5e-6
                         + usage.get("completion_tokens", 300) * 6.0e-6
                     )
+                    self.last_provenance = {
+                        "provider": self.api_url,
+                        "model": model,
+                        "role": role,
+                        "prompt_hash": prompt_hash,
+                        "is_fixture": False,
+                    }
                     return parsed, max(0.01, float(cost))
-        except Exception:
-            return await self.fallback.complete_json(tier, role, prompt, schema)
+        except Exception as exc:
+            if self.allow_fixture_fallback:
+                self.last_provenance = {"provider": "fixture_fallback", "model": model, "prompt_hash": prompt_hash, "is_fixture": True}
+                return await self.fallback.complete_json(tier, role, prompt, schema)
+            raise RuntimeError(f"LLM_PROVIDER_UNAVAILABLE: {exc}") from exc

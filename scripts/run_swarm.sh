@@ -5,7 +5,8 @@
 # Runs the persistent multi-orchestrator ScientistTwo swarm over the World
 # Knowledge DAG with asynchronous human steering, parallel Category Orchestrator
 # spin-up, fixed or dynamic compute-budgeted ScientistTwo agent scaling, live
-# Meta-Controller HTTP control plane API, and optional remote Execution Harness.
+# Meta-Controller HTTP control plane API, separate worker/verifier fleet routing,
+# and provenance-fenced canonical VERIFIED_CLAIM promotion.
 # =============================================================================
 set -euo pipefail
 
@@ -21,11 +22,16 @@ CYCLE_INTERVAL_S="5.0"
 API_HOST="${GAIA_API_HOST:-127.0.0.1}"
 API_PORT="${GAIA_API_PORT:-8770}"
 HARNESS_URL="${GAIA_HARNESS_URL:-}"
+VERIFIER_URL="${GAIA_VERIFIER_URL:-}"
+AUTH_TOKEN="${GAIA_AUTH_TOKEN:-}"
 BUDGET_NCU="${GAIA_BUDGET_NCU:-1000.0}"
 AGENT_MODE="dynamic"
 AGENTS_PER_ORCH="1"
 DIRECTION=""
 DISCARD_FAILED="0"
+REAL_ML_EXECUTOR="${GAIA_REAL_ML_EXECUTOR:-0}"
+ALLOW_FIXTURE_MODE="${GAIA_ALLOW_FIXTURE_MODE:-0}"
+DRAIN_BRANCHES="1"
 STEER_DIRECTIVES=()
 MUTE_TOPICS=()
 SPAWN_ORCHESTRATORS=()
@@ -45,10 +51,16 @@ Options:
   --cycle-interval-s SEC        Pause between cycles in --daemon mode (default: 5.0)
   --api-host HOST               Meta-Controller HTTP API bind host (default: 127.0.0.1)
   --api-port PORT               Meta-Controller HTTP API bind port; 0 disables API (default: 8770)
-  --harness-url URL             Remote CV Execution Harness URL (e.g., http://127.0.0.1:8765)
+  --harness-url URL             Remote UNTRUSTED_WORKER Execution Harness URL (e.g., http://127.0.0.1:8765)
+  --verifier-url URL            Remote SEALED_VERIFIER Execution Harness URL (e.g., http://127.0.0.1:8766)
+  --auth-token TOKEN            Bearer token passed to authenticated remote harnesses
   --budget-ncu NCU              Global compute budget in NCUs per Meta-Controller epoch (default: 1000.0)
   --agent-mode dynamic|fixed    Dynamic compute-budgeted or hardcoded ScientistTwo agent count (default: dynamic)
   --agents-per-orch N           Fixed or max parallel ScientistTwo agents per orchestrator (default: 1)
+  --real-ml-executor            Enable real isolated python3 -I ML benchmark executor (MEASURED_REAL)
+  --allow-fixture-mode          Allow isolated FIXTURE_VERIFIED promotion for simulation runs
+                                (default: off — fixtures are blocked from canonical VERIFIED_CLAIM)
+  --no-drain-branches           Do not drain durable sibling/major-pivot branch jobs during cycle
   --steer TOPIC[:WEIGHT]        Boost research priority for TOPIC (repeatable, default weight 3.0)
   --mute TOPIC                  Hard-mute TOPIC via governance mask m_v = 0 (repeatable)
   --spawn-orchestrator V:T1,T2  Spin up an additional Category Orchestrator for vertical V & topics T1,T2 (repeatable)
@@ -76,6 +88,10 @@ while [[ $# -gt 0 ]]; do
       API_PORT="$2"; shift 2 ;;
     --harness-url)
       HARNESS_URL="$2"; shift 2 ;;
+    --verifier-url)
+      VERIFIER_URL="$2"; shift 2 ;;
+    --auth-token)
+      AUTH_TOKEN="$2"; shift 2 ;;
     --budget-ncu)
       BUDGET_NCU="$2"; shift 2 ;;
     --agent-mode)
@@ -87,6 +103,12 @@ while [[ $# -gt 0 ]]; do
       shift 2 ;;
     --agents-per-orch)
       AGENTS_PER_ORCH="$2"; shift 2 ;;
+    --real-ml-executor)
+      REAL_ML_EXECUTOR="1"; shift 1 ;;
+    --allow-fixture-mode)
+      ALLOW_FIXTURE_MODE="1"; shift 1 ;;
+    --no-drain-branches)
+      DRAIN_BRANCHES="0"; shift 1 ;;
     --steer)
       STEER_DIRECTIVES+=("$2"); shift 2 ;;
     --mute)
@@ -132,11 +154,16 @@ export GAIA_ARG_CYCLE_INTERVAL_S="${CYCLE_INTERVAL_S}"
 export GAIA_ARG_API_HOST="${API_HOST}"
 export GAIA_ARG_API_PORT="${API_PORT}"
 export GAIA_ARG_HARNESS_URL="${HARNESS_URL}"
+export GAIA_ARG_VERIFIER_URL="${VERIFIER_URL}"
+export GAIA_ARG_AUTH_TOKEN="${AUTH_TOKEN}"
 export GAIA_ARG_BUDGET_NCU="${BUDGET_NCU}"
 export GAIA_ARG_AGENT_MODE="${AGENT_MODE}"
 export GAIA_ARG_AGENTS_PER_ORCH="${AGENTS_PER_ORCH}"
 export GAIA_ARG_DIRECTION="${DIRECTION}"
 export GAIA_ARG_DISCARD_FAILED="${DISCARD_FAILED}"
+export GAIA_ARG_REAL_ML_EXECUTOR="${REAL_ML_EXECUTOR}"
+export GAIA_ARG_ALLOW_FIXTURE_MODE="${ALLOW_FIXTURE_MODE}"
+export GAIA_ARG_DRAIN_BRANCHES="${DRAIN_BRANCHES}"
 export GAIA_ARG_STEER_NL="${STEER_NL}"
 export GAIA_ARG_MUTE_NL="${MUTE_NL}"
 export GAIA_ARG_SPAWN_NL="${SPAWN_NL}"
@@ -159,11 +186,16 @@ cycle_interval_s = float(os.environ["GAIA_ARG_CYCLE_INTERVAL_S"])
 api_host = os.environ["GAIA_ARG_API_HOST"]
 api_port = int(os.environ["GAIA_ARG_API_PORT"])
 harness_url = os.environ["GAIA_ARG_HARNESS_URL"] or None
+verifier_url = os.environ["GAIA_ARG_VERIFIER_URL"] or None
+auth_token = os.environ["GAIA_ARG_AUTH_TOKEN"]
 budget_ncu = float(os.environ["GAIA_ARG_BUDGET_NCU"])
 agent_mode = os.environ["GAIA_ARG_AGENT_MODE"]
 agents_per_orch = int(os.environ["GAIA_ARG_AGENTS_PER_ORCH"])
 direction = os.environ["GAIA_ARG_DIRECTION"]
 discard_failed = os.environ["GAIA_ARG_DISCARD_FAILED"] == "1"
+real_ml_executor = os.environ["GAIA_ARG_REAL_ML_EXECUTOR"] == "1"
+allow_fixture_mode = os.environ["GAIA_ARG_ALLOW_FIXTURE_MODE"] == "1"
+drain_branches = os.environ["GAIA_ARG_DRAIN_BRANCHES"] == "1"
 steer_list = [s.strip() for s in os.environ["GAIA_ARG_STEER_NL"].splitlines() if s.strip()]
 mute_list = [s.strip() for s in os.environ["GAIA_ARG_MUTE_NL"].splitlines() if s.strip()]
 spawn_list = [s.strip() for s in os.environ["GAIA_ARG_SPAWN_NL"].splitlines() if s.strip()]
@@ -174,11 +206,20 @@ async def main() -> None:
         state_dir=state_dir,
         global_epoch_budget_ncu=budget_ncu,
         remote_harness_url=harness_url,
+        remote_verifier_url=verifier_url,
         ingest_falsified=not discard_failed,
+        allow_fixture_promotion=allow_fixture_mode,
+        enable_real_ml_executor=real_ml_executor,
+        auth_token=auth_token,
     )
 
     if cluster.dag.summary_stats()["total_claims"] == 0 and Path(seed_blob).exists():
-        seed_res = cluster.ingest_from_blob(seed_blob, materialize_top_n=2)
+        seed_res = cluster.ingest_from_blob(
+            seed_blob,
+            materialize_top_n=2,
+            auto_reproduce=real_ml_executor,
+            allow_fixture_baseline=allow_fixture_mode,
+        )
         print(
             f"[GAIA] Auto-seeded World Knowledge DAG from {seed_blob}: "
             f"{seed_res['ingested_count']} works, {len(seed_res['materialized_baseline_claims'])} baseline claims.",
@@ -190,6 +231,7 @@ async def main() -> None:
         co.agent_count_mode = agent_mode
         co.fixed_agent_count = agents_per_orch
         co.max_agents = max(agents_per_orch, co.max_agents)
+        co.allow_fixture_baselines = allow_fixture_mode
 
     for spec in spawn_list:
         if ":" not in spec:
@@ -202,7 +244,9 @@ async def main() -> None:
             agent_count_mode=agent_mode,
             fixed_agent_count=agents_per_orch,
             max_agents=max(agents_per_orch, 8),
+            transfer_ownership=True,
         )
+        co.allow_fixture_baselines = allow_fixture_mode
         print(
             f"[GAIA] Spawned parallel orchestrator {co.orchestrator_id} ({co.vertical.value}) -> topics={sorted(co.owned_topics)}",
             file=sys.stderr,
@@ -239,7 +283,7 @@ async def main() -> None:
         api_url = await api_server.start()
         print(
             f"[GAIA] Meta-Controller HTTP API listening on {api_url} "
-            "(POST /v1/directives, /v1/orchestrators, /v1/harnesses/register, GET /v1/status)",
+            "(POST /v1/directives, /v1/orchestrators, /v1/harnesses/register, /v1/preflight/check, GET /v1/status)",
             file=sys.stderr,
         )
 
@@ -251,12 +295,14 @@ async def main() -> None:
                 summary = await cluster.run_swarm_cycle(
                     custom_direction=direction,
                     max_parallel_per_orchestrator=agents_per_orch,
+                    drain_branch_jobs=drain_branches,
                 )
                 print(
                     f"[GAIA] Daemon cycle {cycle_idx} (epoch={summary['control_epoch']}): "
                     f"branches={summary['branches_executed']} verified={summary['verified_claims']} "
-                    f"falsified={summary['falsified_paths']} stalled={summary['stalled']} "
-                    f"dag_claims={summary['dag_summary']['total_claims']}",
+                    f"fixture_verified={summary['fixture_verified_claims']} "
+                    f"falsified={summary['falsified_paths']} blocked={summary['operational_blocked']} "
+                    f"stalled={summary['stalled']} dag_claims={summary['dag_summary']['total_claims']}",
                     file=sys.stderr,
                 )
                 await asyncio.sleep(cycle_interval_s)
@@ -266,6 +312,7 @@ async def main() -> None:
                 summary = await cluster.run_swarm_cycle(
                     custom_direction=direction,
                     max_parallel_per_orchestrator=agents_per_orch,
+                    drain_branch_jobs=drain_branches,
                 )
                 all_cycles.append(summary)
             output = {

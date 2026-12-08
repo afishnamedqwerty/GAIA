@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from GAIA_engine.models import DomainVertical, new_id
@@ -71,15 +73,57 @@ class HumanDirective:
 
 
 class CreditQuotaLedger:
-    """Double-entry NCU Credit & Quota Ledger enforcing budget conservation & non-starvation."""
+    """Durable double-entry NCU Credit & Quota Ledger enforcing budget conservation & non-starvation."""
 
-    def __init__(self) -> None:
+    def __init__(self, db_path: str | Path | None = None, authorized_pool_ncu: float = 1_000_000.0):
+        self.db_path = Path(db_path) if db_path is not None else None
         self._lock = threading.RLock()
         self._seq: int = 0
         self._entries: list[CreditLedgerEntry] = []
-        self._balances: dict[str, float] = {"GLOBAL_POOL": 0.0}
-        self._reservations: dict[str, tuple[str, DomainVertical, float]] = {}  # charter_id -> (orch_id, vertical, amount)
+        self._balances: dict[str, float] = {"GLOBAL_POOL": authorized_pool_ncu}
+        self._reservations: dict[str, tuple[str, DomainVertical, float]] = {}
         self._starvation_events: int = 0
+        if self.db_path is not None:
+            self._init_and_hydrate_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self.db_path is not None
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_and_hydrate_db(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cp_credit_ledger_entries (
+                    entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    control_epoch INTEGER NOT NULL,
+                    account_id TEXT NOT NULL,
+                    vertical TEXT NOT NULL,
+                    entry_type TEXT NOT NULL,
+                    delta_ncu REAL NOT NULL,
+                    reference_id TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            rows = conn.execute("SELECT * FROM cp_credit_ledger_entries ORDER BY entry_id ASC").fetchall()
+            for r in rows:
+                ent = CreditLedgerEntry(
+                    entry_id=int(r["entry_id"]),
+                    control_epoch=int(r["control_epoch"]),
+                    account_id=r["account_id"],
+                    vertical=DomainVertical(r["vertical"]),
+                    entry_type=r["entry_type"],
+                    delta_ncu=float(r["delta_ncu"]),
+                    reference_id=r["reference_id"],
+                    created_at=float(r["created_at"]),
+                )
+                self._entries.append(ent)
+                self._seq = max(self._seq, ent.entry_id)
+                self._balances[ent.account_id] = self._balances.get(ent.account_id, 0.0) + ent.delta_ncu
 
     def _append(
         self,
@@ -91,6 +135,7 @@ class CreditQuotaLedger:
         reference_id: str,
     ) -> CreditLedgerEntry:
         self._seq += 1
+        now = time.time()
         entry = CreditLedgerEntry(
             entry_id=self._seq,
             control_epoch=control_epoch,
@@ -99,9 +144,18 @@ class CreditQuotaLedger:
             entry_type=entry_type,
             delta_ncu=delta_ncu,
             reference_id=reference_id,
+            created_at=now,
         )
         self._entries.append(entry)
         self._balances[account_id] = self._balances.get(account_id, 0.0) + delta_ncu
+        if self.db_path is not None:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT INTO cp_credit_ledger_entries (control_epoch, account_id, vertical, entry_type, delta_ncu, reference_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (control_epoch, account_id, vertical.value, entry_type, delta_ncu, reference_id, now),
+                )
+                conn.execute("COMMIT")
         return entry
 
     def balance(self, account_id: str) -> float:

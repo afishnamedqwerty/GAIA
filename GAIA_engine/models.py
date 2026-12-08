@@ -26,10 +26,18 @@ class EpistemicStatus(str, Enum):
     OPEN_CONJECTURE = "OPEN_CONJECTURE"
     REBASING = "REBASING"
     VERIFIED_CLAIM = "VERIFIED_CLAIM"
+    FIXTURE_VERIFIED = "FIXTURE_VERIFIED"
     FALSIFIED_PATH = "FALSIFIED_PATH"
     UNDERDETERMINED_STALLED = "UNDERDETERMINED_STALLED"
+    OPERATIONAL_BLOCKED = "OPERATIONAL_BLOCKED"
     SUPERSEDED = "SUPERSEDED"
     RETRACTED = "RETRACTED"
+
+
+class EvidenceMode(str, Enum):
+    SIMULATION_FIXTURE = "SIMULATION_FIXTURE"
+    MEASURED_EMULATOR = "MEASURED_EMULATOR"
+    MEASURED_REAL = "MEASURED_REAL"
 
 
 class DomainVertical(str, Enum):
@@ -100,6 +108,10 @@ class OracleExhaustedError(InvariantViolationError):
 
 class SignatureVerificationError(InvariantViolationError):
     """Cryptographic attestation verification failure."""
+
+
+class FixturePromotionBlockedError(InvariantViolationError):
+    """Raised when a SIMULATION_FIXTURE attempts canonical VERIFIED_CLAIM promotion."""
 
 
 class LeaseError(RuntimeError):
@@ -480,6 +492,8 @@ class ClaimRecord:
     verifier_key_id: str | None = None
     verifier_signature: str | None = None
     reproduction_divergence: float | None = None
+    evidence_mode: EvidenceMode = EvidenceMode.SIMULATION_FIXTURE
+    provenance: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -496,6 +510,8 @@ class ExperimentRunRecord:
     harness_signature: str
     compute_cost_usd: float
     executed_epoch: int
+    evidence_mode: EvidenceMode = EvidenceMode.SIMULATION_FIXTURE
+    provenance: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -512,7 +528,7 @@ class DagEdge:
 class LeaseGrant:
     lease_id: str
     lease_key: str
-    mode: str  # SHARED_SCOUT | EXCLUSIVE_FINISHER | REOPEN_LEASE
+    mode: str  # SHARED_SCOUT | EXCLUSIVE_FINISHER | VERIFIER_AUDIT | REOPEN_LEASE
     charter_id: str
     fencing_token: int
     ttl_seconds: float
@@ -520,6 +536,11 @@ class LeaseGrant:
     baseline_id: str
     contract_id: str
     witness_id: str | None = None
+    role: str = "scout"
+    allowed_stage: str = "SUBSET"
+    bundle_digest: str | None = None
+    candidate_artifact_hash: str | None = None
+    baseline_artifact_hash: str | None = None
 
 
 @dataclass

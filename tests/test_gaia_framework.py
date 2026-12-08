@@ -24,6 +24,8 @@ from GAIA_engine.models import (
     EdgeKind,
     EpistemicStatus,
     EvaluationContract,
+    EvidenceMode,
+    FixturePromotionBlockedError,
     OracleCycleViolationError,
     OracleExhaustedError,
     SourceOrigin,
@@ -40,22 +42,35 @@ from GAIA_engine.world_DAG.lease_manager import LeaseManager
 from control_plane.anti_duplication_engine.sds import DedupVerdict, LeaseProposal
 from control_plane.category_orchestrators.orchestrator import ScoutFinisherPIDState
 from control_plane.elastic_scaling_rule.scaling_engine import ElasticScalingEngine
+from control_plane.meta_controller.meta_controller import GlobalMetaController
+from CV_execution_harness.contracts import TrustTier
 from CV_execution_harness.gateway import (
     CrossVerticalExecutionHarness,
     HarnessHTTPServer,
+    RemoteClusterPreFlightClient,
     RemoteExecutionHarnessClient,
     run_epistemic_chaos_canary_suite,
 )
 from CV_execution_harness.security_and_crypto import SeedKDF
 from CV_statistical_gating.decision_engine import StatisticalGatingEngine
-from CV_statistical_gating.elond_and_holdout import HoldoutVault, PartitionedELondController, ShardState
-from CV_statistical_gating.eprocesses import EProcessFamily, RunningEProcess
+from CV_statistical_gating.elond_and_holdout import (
+    HoldoutVault,
+    PartitionedELondController,
+    ShardState,
+    VerticalELondStream,
+)
+from CV_statistical_gating.eprocesses import (
+    EProcessFamily,
+    RunningEProcess,
+    compute_required_replicates,
+)
 from CV_statistical_gating.vertical_adapters import (
     CrossVerticalAdapterRegistry,
     VerticalObservationBundle,
     compute_plate_z_prime,
     transform_physics_control_variates,
 )
+from scientist_two.llm_router import AutonomousResearchLLMRouter, OpenAICompatibleLLMRouter
 from scientist_two.manuscript_compiler import GroundedManuscriptCompiler, render_latex_to_pdf_bytes
 from scientist_two.types_and_guards import (
     CharterPacket,
@@ -137,11 +152,13 @@ def test_subsystem1_invariants_i1_to_i6(tmp_path: Path):
     )
     dag.register_evaluation_contract(ctr)
 
-    # Invariant I2: clean candidate passes even though sharing foundational runtime; tainted fails!
+    # Invariant I2 (Fail-Closed): clean passes, tainted fails, unregistered fails, unknown contract fails
     assert dag.assert_oracle_independence(clean_cand_h, "ctr_1") is True
     assert dag.assert_oracle_independence(tainted_h, "ctr_1") is False
+    assert dag.assert_oracle_independence(sha256_hex("unregistered_art"), "ctr_1") is False
+    assert dag.assert_oracle_independence(clean_cand_h, "ctr_unknown") is False
 
-    # Insert baseline claim
+    # Insert measured baseline claim
     base_claim = ClaimRecord(
         claim_id="clm_base", topic_id="T1", vertical=DomainVertical.ML_AI_SYSTEMS,
         status=EpistemicStatus.VERIFIED_CLAIM, contract_id="ctr_1", artifact_hash=clean_base_h,
@@ -150,14 +167,30 @@ def test_subsystem1_invariants_i1_to_i6(tmp_path: Path):
         ast_footprint_ops={"symbols": ["attn.py::base"]}, assumption_hashes=(asm1.canonical_hash,),
         statistics={"baseline_mean": 0.70}, dag_epoch_read=0, dag_epoch_commit=0,
         verifier_key_id=vkey.key_id, verifier_signature="ab" * 32,
+        evidence_mode=EvidenceMode.MEASURED_REAL,
     )
     ep_base = dag.insert_claim_direct(base_claim)
 
-    # Invariant I4: Fencing token preemption rejects stale commit
+    # Invariant I4: Fencing token preemption rejects stale commit; Fixture provenance blocked from VERIFIED_CLAIM
     g1 = leases.acquire_finisher_lease("clm_base", "ctr_1", "cluster_x", "chr_1")
     leases.revoke_lease(g1.lease_id)
     g2 = leases.acquire_finisher_lease("clm_base", "ctr_1", "cluster_x", "chr_2")
     assert g2.fencing_token > g1.fencing_token
+
+    fixture_cand = ClaimRecord(
+        claim_id="clm_fixture_blocked", topic_id="T1", vertical=DomainVertical.ML_AI_SYSTEMS,
+        status=EpistemicStatus.VERIFIED_CLAIM, contract_id="ctr_1", target_baseline_id="clm_base",
+        artifact_hash=clean_cand_h, mechanism_canonical_key=sha256_hex("k_fix"),
+        bottleneck_vec=deterministic_embed("attn"), mechanism_vec=deterministic_embed("fix"),
+        mechanism_spec={"summary": "fix"}, ast_footprint_ops={"symbols": ["attn.py::fix"]},
+        assumption_hashes=(asm1.canonical_hash,), statistics={"mean_delta": 0.05},
+        dag_epoch_read=ep_base, dag_epoch_commit=0,
+        evidence_mode=EvidenceMode.SIMULATION_FIXTURE,
+    )
+    payload = b"attest:clm_c1"
+    sig = vkey.sign_hex(payload)
+    with pytest.raises(FixturePromotionBlockedError):
+        dag.commit_verified_bundle(fixture_cand, g2.lease_key, g2.fencing_token, payload, sig, vkey.key_id)
 
     cand1 = ClaimRecord(
         claim_id="clm_c1", topic_id="T1", vertical=DomainVertical.ML_AI_SYSTEMS,
@@ -167,14 +200,13 @@ def test_subsystem1_invariants_i1_to_i6(tmp_path: Path):
         mechanism_spec={"summary": "c1"}, ast_footprint_ops={"symbols": ["attn.py::head"]},
         assumption_hashes=(asm1.canonical_hash,), statistics={"mean_delta": 0.05},
         dag_epoch_read=ep_base, dag_epoch_commit=0,
+        evidence_mode=EvidenceMode.MEASURED_REAL,
     )
-    payload = b"attest:clm_c1"
-    sig = vkey.sign_hex(payload)
 
     with pytest.raises(StaleFencingTokenError):
         dag.commit_verified_bundle(cand1, g1.lease_key, g1.fencing_token, payload, sig, vkey.key_id)
 
-    # Valid commit succeeds (Case A)
+    # Valid measured commit succeeds (Case A)
     res_a = dag.commit_verified_bundle(cand1, g2.lease_key, g2.fencing_token, payload, sig, vkey.key_id)
     assert res_a.status == "COMMITTED"
 
@@ -192,6 +224,7 @@ def test_subsystem1_invariants_i1_to_i6(tmp_path: Path):
         mechanism_spec={"summary": "c2"}, ast_footprint_ops={"symbols": ["kv_cache.py::quant"]},
         assumption_hashes=(asm1.canonical_hash,), statistics={"mean_delta": 0.04},
         dag_epoch_read=ep_base, dag_epoch_commit=0,
+        evidence_mode=EvidenceMode.MEASURED_REAL,
     )
     res_b = dag.commit_verified_bundle(cand2, g3.lease_key, g3.fencing_token, payload, sig, vkey.key_id)
     assert res_b.status == "COMMITTED_ORTHOGONAL_MERGE_QUEUED"
@@ -206,6 +239,7 @@ def test_subsystem1_invariants_i1_to_i6(tmp_path: Path):
         mechanism_spec={"summary": "c3"}, ast_footprint_ops={"symbols": ["attn.py::head"]},
         assumption_hashes=(asm1.canonical_hash,), statistics={"mean_delta": 0.06},
         dag_epoch_read=ep_base, dag_epoch_commit=0,
+        evidence_mode=EvidenceMode.MEASURED_REAL,
     )
     with pytest.raises(OracleExhaustedError):
         dag.commit_verified_bundle(cand3, g4.lease_key, g4.fencing_token, payload, sig, vkey.key_id)
@@ -240,7 +274,11 @@ def test_subsystem1_invariants_i1_to_i6(tmp_path: Path):
 
 def test_subsystem2_ppr_spectral_split_pid_and_sds(tmp_path: Path):
     cluster = GAIASwarmCluster(state_dir=tmp_path / "state")
+    # Default ingestion leaves metadata-only external baselines as EXTERNAL_UNREPRODUCED
     cluster.ingest_from_blob(ROOT / "storage_blob", materialize_top_n=1)
+    assert len(cluster.dag.list_claims(topic_id="TOPIC_ML_ATTENTION", status=EpistemicStatus.VERIFIED_CLAIM)) == 0
+    ext_claims = cluster.dag.list_claims(topic_id="TOPIC_ML_ATTENTION", status=EpistemicStatus.EXTERNAL_UNREPRODUCED)
+    assert len(ext_claims) == 1
 
     # Human steering boost vs hard mute
     boost_res = cluster.gmc.upsert_human_directive("TOPIC_ML_ATTENTION", boost_weight=5.0)
@@ -273,7 +311,7 @@ def test_subsystem2_ppr_spectral_split_pid_and_sds(tmp_path: Path):
         assert 0.15 <= f_lo <= 0.50
 
     # 3-Tier SDS: identical proposal blocked at Tier-1; distinct mechanism allowed
-    base = cluster.dag.list_claims(topic_id="TOPIC_ML_ATTENTION", status=EpistemicStatus.VERIFIED_CLAIM)[0]
+    base = ext_claims[0]
     owner_id, owner_ep = cluster.gmc.topic_ownership["TOPIC_ML_ATTENTION"]
     prop1 = LeaseProposal(
         orchestrator_id=owner_id, ownership_epoch=owner_ep, topic_id="TOPIC_ML_ATTENTION",
@@ -426,6 +464,95 @@ def test_subsystem4_context_packer_and_manuscript_compiler():
 # Subsystem 5 Tests: SPIFFE Policy, SeedKDF, Chaos Canaries & Remote Harness
 # =============================================================================
 
+def test_subsystem5_zero_cross_subsystem_imports():
+    """Verify CV_execution_harness has zero Python imports from other GAIA subsystems (Option B isolation)."""
+    import ast
+
+    forbidden_roots = {"GAIA_engine", "control_plane", "CV_statistical_gating", "scientist_two"}
+    harness_dir = ROOT / "CV_execution_harness"
+    py_files = sorted(harness_dir.glob("*.py"))
+    assert len(py_files) >= 5
+
+    violations: list[str] = []
+    for fpath in py_files:
+        tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top in forbidden_roots:
+                        violations.append(f"{fpath.name}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                if top in forbidden_roots:
+                    violations.append(f"{fpath.name}: from {node.module} import ...")
+
+    assert violations == [], f"Cross-subsystem imports found in CV_execution_harness: {violations}"
+
+
+def test_remote_harness_preflight_enforcement(tmp_path: Path):
+    """Verify standalone remote harness validates leases & Oracle Independence against Meta-Controller HTTP API (including ZERO verifier bypass)."""
+    async def _run() -> None:
+        cluster = GAIASwarmCluster(state_dir=tmp_path / "pf_state", allow_fixture_promotion=True)
+        cluster.ingest_from_blob(ROOT / "storage_blob", materialize_top_n=1, allow_fixture_baseline=True)
+        mc_server = MetaControllerHTTPServer(cluster, host="127.0.0.1", port=18772)
+        mc_url = await mc_server.start()
+
+        try:
+            base = cluster.dag.list_claims(topic_id="TOPIC_ML_ATTENTION", status=EpistemicStatus.FIXTURE_VERIFIED)[0]
+            grant = cluster.leases.acquire_scout_lease(base.claim_id, base.contract_id, "chr_remote_pf", baseline_artifact_hash=base.artifact_hash)
+
+            standalone_harness = CrossVerticalExecutionHarness(
+                preflight_provider=RemoteClusterPreFlightClient(mc_url),
+                enforce_leases=True,
+                trust_tier=TrustTier.UNTRUSTED_WORKER,
+            )
+            verifier_harness = CrossVerticalExecutionHarness(
+                preflight_provider=RemoteClusterPreFlightClient(mc_url),
+                enforce_leases=True,
+                trust_tier=TrustTier.SEALED_VERIFIER,
+            )
+
+            # 1. Forged/invalid lease is rejected remotely via /v1/preflight/check
+            bad_rec = await standalone_harness.execute(
+                "chr_forged", base.contract_id, "SUBSET",
+                base.artifact_hash, "PATCH_V1:clean", 3, "lease_forged", 999999,
+                vertical=DomainVertical.ML_AI_SYSTEMS.value, caller_role="scout",
+            )
+            assert bad_rec.status == HarnessStatus.SECURITY_VIOLATION
+
+            # 2. Forged VERIFIER lease is ALSO rejected (zero caller_role == "verifier" bypass!)
+            forged_ver = await verifier_harness.execute(
+                "chr_forged_v", base.contract_id, "VERIFIER_SEALED",
+                base.artifact_hash, "PATCH_V1:clean", 6, "lease_forged_v", 999999,
+                vertical=DomainVertical.ML_AI_SYSTEMS.value, caller_role="verifier",
+            )
+            assert forged_ver.status == HarnessStatus.SECURITY_VIOLATION
+
+            # 3. Active valid scout lease passes remote preflight and returns signed OK receipt
+            ok_rec = await standalone_harness.execute(
+                "chr_remote_pf", base.contract_id, "SUBSET",
+                base.artifact_hash, "PATCH_V1:clean", 3, grant.lease_id, grant.fencing_token,
+                vertical=DomainVertical.ML_AI_SYSTEMS.value, caller_role="scout",
+            )
+            assert ok_rec.status == HarnessStatus.OK
+            ok_env = standalone_harness.get_signed_receipt(ok_rec.run_id)
+            assert ok_env is not None and standalone_harness.attestor.verify_envelope(ok_env) is True
+
+            # 4. After lease revocation, remote preflight blocks immediately
+            cluster.leases.revoke_lease(grant.lease_id)
+            revoked_rec = await standalone_harness.execute(
+                "chr_remote_pf_2", base.contract_id, "SUBSET",
+                base.artifact_hash, "PATCH_V1:after_revoke", 3, grant.lease_id, grant.fencing_token,
+                vertical=DomainVertical.ML_AI_SYSTEMS.value, caller_role="scout",
+            )
+            assert revoked_rec.status == HarnessStatus.SECURITY_VIOLATION
+        finally:
+            await mc_server.stop()
+
+    asyncio.run(_run())
+
+
 def test_subsystem5_chaos_canaries_spiffe_and_seed_kdf():
     harness = CrossVerticalExecutionHarness(enforce_leases=False)
 
@@ -456,26 +583,394 @@ def test_subsystem5_chaos_canaries_spiffe_and_seed_kdf():
 
 
 # =============================================================================
+# Slice 1-4 Hardening Verification Tests (Audit Closure)
+# =============================================================================
+
+def test_slice1_live_measured_real_two_machine_transaction_and_tamper_rejection(tmp_path: Path):
+    """Full live MEASURED_REAL end-to-end transaction across separate remote Worker + Sealed Verifier + Meta-Controller with remote preflight & Bearer auth."""
+    async def _run() -> None:
+        cluster = GAIASwarmCluster(
+            state_dir=tmp_path / "measured_state",
+            allow_fixture_promotion=False,  # Strict production mode: ONLY MEASURED_REAL can become VERIFIED_CLAIM!
+            enable_real_ml_executor=True,
+            auth_token="shared_cluster_secret",
+        )
+        mc_server = MetaControllerHTTPServer(cluster, host="127.0.0.1", port=18775)
+        mc_url = await mc_server.start()
+
+        # Separate UNTRUSTED_WORKER and SEALED_VERIFIER remote harness servers with distinct random Ed25519 keys
+        worker_harness = CrossVerticalExecutionHarness(
+            preflight_provider=RemoteClusterPreFlightClient(mc_url),
+            enforce_leases=True,
+            executor_id="remote_ml_worker_01",
+            trust_tier=TrustTier.UNTRUSTED_WORKER,
+            enable_real_ml_executor=True,
+        )
+        verifier_harness = CrossVerticalExecutionHarness(
+            preflight_provider=RemoteClusterPreFlightClient(mc_url),
+            enforce_leases=True,
+            executor_id="remote_ml_verifier_01",
+            trust_tier=TrustTier.SEALED_VERIFIER,
+            enable_real_ml_executor=True,
+        )
+        assert worker_harness.attestor.keypair.public_bytes() != verifier_harness.attestor.keypair.public_bytes()
+
+        w_server = HarnessHTTPServer(
+            worker_harness, host="127.0.0.1", port=18766, auth_tokens={"shared_cluster_secret": "worker"}
+        )
+        v_server = HarnessHTTPServer(
+            verifier_harness, host="127.0.0.1", port=18767, auth_tokens={"shared_cluster_secret": "verifier"}
+        )
+        w_url = await w_server.start()
+        v_url = await v_server.start()
+
+        try:
+            import aiohttp
+
+            # Register both remote nodes via HTTP API (also verify 0.0.0.0 is rejected!)
+            w_tel = worker_harness.telemetry_summary()
+            v_tel = verifier_harness.telemetry_summary()
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{mc_url}/v1/harnesses/register",
+                    json={"harness_id": "bad_bind", "endpoint_url": "http://0.0.0.0:8765"},
+                ) as resp:
+                    assert resp.status == 400
+
+                async with session.post(
+                    f"{mc_url}/v1/harnesses/register",
+                    json={
+                        "harness_id": "remote_ml_worker_01",
+                        "endpoint_url": w_url,
+                        "supported_verticals": ["ML_AI_SYSTEMS"],
+                        "trust_tier": "UNTRUSTED_WORKER",
+                        "public_key_hex": w_tel["signer_public_key_hex"],
+                        "signer_key_id": w_tel["signer_key_id"],
+                        "evidence_modes": w_tel["adapters"],
+                    },
+                ) as resp:
+                    assert resp.status == 200
+
+                async with session.post(
+                    f"{mc_url}/v1/harnesses/register",
+                    json={
+                        "harness_id": "remote_ml_verifier_01",
+                        "endpoint_url": v_url,
+                        "supported_verticals": ["ML_AI_SYSTEMS"],
+                        "trust_tier": "SEALED_VERIFIER",
+                        "public_key_hex": v_tel["signer_public_key_hex"],
+                        "signer_key_id": v_tel["signer_key_id"],
+                        "evidence_modes": v_tel["adapters"],
+                    },
+                ) as resp:
+                    assert resp.status == 200
+
+                # Verify /ready endpoint on remote harness
+                async with session.get(f"{w_url}/ready") as resp:
+                    assert resp.status == 200
+                    ready_data = await resp.json()
+                    assert ready_data["trust_tier"] == "UNTRUSTED_WORKER"
+
+            # Ingest corpus with REAL measured baseline reproduction (executes isolated python3 -I subprocess!)
+            ingest = cluster.ingest_from_blob(
+                ROOT / "storage_blob", materialize_top_n=1, auto_reproduce=True
+            )
+            assert ingest["ingested_count"] == 6
+            ml_bases = cluster.dag.list_claims(topic_id="TOPIC_ML_ATTENTION", status=EpistemicStatus.VERIFIED_CLAIM)
+            assert len(ml_bases) == 1
+            assert ml_bases[0].evidence_mode == EvidenceMode.MEASURED_REAL
+
+            # Run a real ML_AI_SYSTEMS autonomous branch across remote worker + remote sealed verifier!
+            cluster.gmc.run_control_epoch()
+            ml_co = next(co for co in cluster.gmc.orchestrators.values() if co.vertical == DomainVertical.ML_AI_SYSTEMS)
+            branch_res = await cluster.run_single_agent_pipeline(
+                ml_co,
+                custom_direction="Apply quadratic ridge interaction features",
+                topic_override="TOPIC_ML_ATTENTION",
+            )
+            assert branch_res["verdict"] == "VERIFIED_CLAIM"
+            assert branch_res["committed_claim_id"] is not None
+
+            committed = cluster.dag.get_claim(branch_res["committed_claim_id"])
+            assert committed is not None
+            assert committed.status == EpistemicStatus.VERIFIED_CLAIM
+            assert committed.evidence_mode == EvidenceMode.MEASURED_REAL
+
+            # Verify remote worker receipt metric-tampering detection!
+            assert len(worker_harness._executions) >= 2
+            full_exec = next(r for r in worker_harness._executions.values() if r.stage == "FULL_SET")
+            valid_sig = full_exec.envelope.ed25519_signature_hex
+            valid_val = f"{float(full_exec.receipt_payload['mean_gain']):.4f}"
+            assert cluster.harness_client.verify_signature(full_exec.execution_id, "mean_gain", valid_val, valid_sig) is True
+            assert cluster.harness_client.verify_signature(full_exec.execution_id, "mean_gain", "9.9999", valid_sig) is False
+        finally:
+            await v_server.stop()
+            await w_server.stop()
+            await mc_server.stop()
+
+    asyncio.run(_run())
+
+
+def test_slice2_provenance_fencing_and_no_silent_llm_fallback(tmp_path: Path):
+    """Verify fixture claims cannot become VERIFIED_CLAIM, fixture mode isolates to FIXTURE_VERIFIED, and OpenAI router fails closed."""
+    # 1. No silent LLM fallback by default on provider error
+    router = OpenAICompatibleLLMRouter(
+        api_url="http://127.0.0.1:19998/v1/chat/completions",
+        api_key="sk-invalid-test",
+        fallback=AutonomousResearchLLMRouter(seed=1),
+        allow_fixture_fallback=False,
+    )
+    with pytest.raises(RuntimeError, match="LLM_PROVIDER_UNAVAILABLE"):
+        asyncio.run(router.complete_json("MODEL_TIER_FAST", "seed_idea_generator", "hello", {}))
+
+    # 2. Isolated fixture mode promotes strictly to FIXTURE_VERIFIED (never canonical VERIFIED_CLAIM)
+    async def _run_fixture_isolated() -> None:
+        cluster = GAIASwarmCluster(
+            state_dir=tmp_path / "fixture_isolated",
+            allow_fixture_promotion=True,
+            enable_real_ml_executor=False,
+        )
+        cluster.ingest_from_blob(ROOT / "storage_blob", materialize_top_n=1, allow_fixture_baseline=True)
+        cycle = await cluster.run_swarm_cycle(max_parallel_per_orchestrator=1)
+        assert cycle["canonical_verified_claims"] == 0
+        assert cycle["fixture_verified_claims"] >= 3
+
+    asyncio.run(_run_fixture_isolated())
+
+
+def test_slice3_durable_elond_holdout_power_calibration_and_statistical_rigor(tmp_path: Path):
+    """Verify warm-start e-LOND power calibration, QUANTILE_BETTING/BETTING_ONS fixes, SQLite restart durability, and operational isolation."""
+    # 1. Warm-start e-LOND gamma_k sums strictly <= 1.0 and dramatically reduces initial 1/alpha_1 hurdle
+    elond_mem = PartitionedELondController(alpha_global=0.01)
+    ml_stream = elond_mem.streams[DomainVertical.ML_AI_SYSTEMS]
+    gamma_sum = sum(ml_stream.gamma_k(k) for k in range(1, 5000))
+    assert gamma_sum <= 1.0 + 1e-12
+    alpha_1 = elond_mem.peek_current_alpha(DomainVertical.ML_AI_SYSTEMS)
+    assert 1.0 / alpha_1 < 5000.0  # Was ~98,000 before warm-start calibration!
+    req_n = compute_required_replicates(
+        family=EProcessFamily.SELF_NORMALIZED_SYMMETRIC,
+        expected_delta=0.08,
+        rope_delta_min=0.02,
+        noise_std=0.03,
+        target_alpha=alpha_1,
+    )
+    assert 12 <= req_n <= 60
+
+    # 2. QUANTILE_BETTING honors candidate m in CS inversion (no constant-m bug!)
+    q_ep = RunningEProcess(EProcessFamily.QUANTILE_BETTING, rope_delta_min=0.0, quantile_tau=0.5)
+    q_res = q_ep.update([0.0] * 25 + [1.0] * 25, alpha=0.05)
+    assert q_res.cs_lower < 0.5 < q_res.cs_upper
+
+    # 3. BETTING_ONS reports exact clipped estimand & clipped_observations count
+    b_ep = RunningEProcess(EProcessFamily.BETTING_ONS, rope_delta_min=0.0, bounds=(-0.1, 0.1))
+    b_res = b_ep.update([0.5, 0.5, 0.05, 0.05], alpha=0.05)
+    assert b_res.clipped_observations == 2
+    assert abs(b_res.mean_delta - 0.075) < 1e-6  # mean([0.1, 0.1, 0.05, 0.05]) = 0.075
+
+    # 4. Restart durability across SQLite for e-LOND, HoldoutVault, LeaseManager, and GlobalMetaController!
+    db_path = tmp_path / "durable_s1.sqlite"
+    l0_dir = tmp_path / "durable_l0"
+    dag1 = EpistemicDAG(db_path)
+    l0_1 = Layer0Lakehouse(l0_dir)
+    leases1 = LeaseManager(dag1)
+    s3_1 = StatisticalGatingEngine(dag=dag1)
+    gmc1 = GlobalMetaController(dag1, l0_1, leases1, fdr_alpha_lookup=s3_1.elond.peek_current_alpha)
+
+    s3_1.elond.test_and_commit(DomainVertical.ML_AI_SYSTEMS, e_value=5000.0)
+    s3_1.elond.test_and_commit(DomainVertical.ML_AI_SYSTEMS, e_value=0.5)
+    s3_1.vault.provision_shard("ctr_persist", sample_size_n=100, tolerance_tau_gen=0.05)
+    allowed_pre, _, _ = s3_1.vault.reserve_query("ctr_persist", debit_immediately=True)
+    assert allowed_pre is True
+    g_pers = leases1.acquire_scout_lease("clm_p", "ctr_persist", "chr_p")
+    gmc1.upsert_human_directive("TOPIC_PERSIST", boost_weight=4.5, hard_mute=False, rationale="persist check")
+
+    # Recreate completely fresh Python instances against the SAME SQLite database!
+    dag2 = EpistemicDAG(db_path)
+    l0_2 = Layer0Lakehouse(l0_dir)
+    leases2 = LeaseManager(dag2)
+    s3_2 = StatisticalGatingEngine(dag=dag2)
+    gmc2 = GlobalMetaController(dag2, l0_2, leases2, fdr_alpha_lookup=s3_2.elond.peek_current_alpha)
+
+    assert s3_2.elond.streams[DomainVertical.ML_AI_SYSTEMS].next_test_index_k == 3
+    assert s3_2.elond.streams[DomainVertical.ML_AI_SYSTEMS].verified_discoveries_r == 1
+    assert s3_2.vault.shards["ctr_persist"].queries_used_m == 1
+    assert leases2.validate(g_pers.lease_id, g_pers.fencing_token) is True
+    assert any(d.target_node_id == "TOPIC_PERSIST" and d.boost_weight == 4.5 for d in gmc2.directives.values())
+
+    # 5. Operational incidents (OPERATIONAL_BLOCKED) never leak into FALSIFIED_PATH negative priors
+    dag2.upsert_topic_cluster(TopicCluster(topic_id="T_OP", vertical=DomainVertical.ML_AI_SYSTEMS))
+    op_ora = sha256_hex("op_ora_shard")
+    op_art = sha256_hex("op_incident_art")
+    dag2.register_artifact_with_ancestry(ArtifactRecord(op_ora, ArtifactKind.DATASET_SHARD, "kms://op_ora"))
+    dag2.register_artifact_with_ancestry(ArtifactRecord(op_art, ArtifactKind.EXEC_TRACE, "cas://op"))
+    dag2.register_evaluation_contract(
+        EvaluationContract(
+            contract_id="ctr_persist", vertical=DomainVertical.ML_AI_SYSTEMS,
+            harness_image_digest="sha256:h", subset_oracle_uri="s://s", sealed_oracle_shard_ref="kms://op_ora",
+            oracle_root_artifact_hashes=(op_ora,), primary_metric_spec={"name": "acc"},
+            rope_delta_min=0.02, pareto_constraints={}, invariants_spec={}, holdout_query_budget=10,
+        )
+    )
+    op_claim = ClaimRecord(
+        claim_id="clm_op_blocked", topic_id="T_OP", vertical=DomainVertical.ML_AI_SYSTEMS,
+        status=EpistemicStatus.OPERATIONAL_BLOCKED, contract_id="ctr_persist", target_baseline_id=None,
+        artifact_hash=op_art, mechanism_canonical_key=sha256_hex("op_k"),
+        bottleneck_vec=deterministic_embed("attn"), mechanism_vec=deterministic_embed("op"),
+        mechanism_spec={"causal_hypothesis": "transient network timeout"},
+        statistics={},
+        failure_taxonomy=("ORACLE_EXHAUSTED",), dag_epoch_read=0, dag_epoch_commit=0,
+    )
+    dag2.commit_operational_incident(op_claim, "ORACLE_EXHAUSTED")
+    priors = dag2.build_charter_context("clm_p", "ctr_persist", set(), deterministic_embed("attn"))
+    assert len(priors) == 0
+
+
+def test_slice4_outbox_no_rebasing_leak_multiprocess_layer0_hard_mute_and_multipage_pdf(tmp_path: Path):
+    """Verify REBASING never leaks to Layer 0, multi-process Layer 0 sync works, hard_mute blocks dispatch, cold-boot chaos works, and PDFs paginate."""
+    # 1. Multi-process Layer 0 snapshot sync
+    l0_a = Layer0Lakehouse(tmp_path / "mp_l0")
+    l0_b = Layer0Lakehouse(tmp_path / "mp_l0")
+    w = WorkRecord(
+        raw_id="mp_1", source_origin=SourceOrigin.ARXIV,
+        title="Cross-Process Snapshot Sync Verification", abstract="Iceberg watermark test.",
+        authors=["Bob"], pub_year=2026, vertical=DomainVertical.ML_AI_SYSTEMS,
+        arxiv_id_versioned="2601.00001v1", openalex_topic_id="T_MP",
+    )
+    l0_b.ingest_work(w)
+    # Already-open l0_a immediately detects new snapshot via _sync_if_stale()!
+    assert len(l0_a.list_works()) == 1
+    assert len(l0_a.search_dual_space("Iceberg watermark", top_k=3)) == 1
+
+    # 2. REBASING claim does NOT project into Layer 0 via project_pending_outbox
+    dag = EpistemicDAG(tmp_path / "outbox_dag.sqlite")
+    leases = LeaseManager(dag)
+    vkey = Ed25519KeyPair.from_seed("v_ob", "ob-key")
+    dag.register_verifier_public_key(vkey.key_id, vkey.public_bytes())
+    dag.upsert_topic_cluster(TopicCluster(topic_id="T_OB", vertical=DomainVertical.ML_AI_SYSTEMS))
+    base_h = sha256_hex("ob_base")
+    cand_h = sha256_hex("ob_cand")
+    ora_h = sha256_hex("ob_ora")
+    dag.register_artifact_with_ancestry(ArtifactRecord(base_h, ArtifactKind.CODE_REPO, "cas://b"))
+    dag.register_artifact_with_ancestry(ArtifactRecord(cand_h, ArtifactKind.CODE_REPO, "cas://c", parent_hashes=(base_h,)))
+    dag.register_artifact_with_ancestry(ArtifactRecord(ora_h, ArtifactKind.DATASET_SHARD, "kms://o"))
+    dag.register_evaluation_contract(
+        EvaluationContract(
+            contract_id="ctr_ob", vertical=DomainVertical.ML_AI_SYSTEMS,
+            harness_image_digest="sha256:h", subset_oracle_uri="s://s", sealed_oracle_shard_ref="kms://o",
+            oracle_root_artifact_hashes=(ora_h,), primary_metric_spec={"name": "acc"},
+            rope_delta_min=0.02, pareto_constraints={}, invariants_spec={}, holdout_query_budget=10,
+        )
+    )
+    ep0 = dag.insert_claim_direct(
+        ClaimRecord(
+            claim_id="clm_ob_base", topic_id="T_OB", vertical=DomainVertical.ML_AI_SYSTEMS,
+            status=EpistemicStatus.VERIFIED_CLAIM, contract_id="ctr_ob", artifact_hash=base_h,
+            mechanism_canonical_key=sha256_hex("kb"), bottleneck_vec=deterministic_embed("b"),
+            mechanism_vec=deterministic_embed("b"), mechanism_spec={}, ast_footprint_ops={"symbols": ["f.py::x"]},
+            statistics={"baseline_mean": 0.70},
+            dag_epoch_read=0, dag_epoch_commit=0, verifier_key_id=vkey.key_id, verifier_signature="aa" * 32,
+            evidence_mode=EvidenceMode.MEASURED_REAL,
+        )
+    )
+    payload = b"ob_attest"
+    sig = vkey.sign_hex(payload)
+    g1 = leases.acquire_finisher_lease("clm_ob_base", "ctr_ob", "c1", "chr1")
+    c1 = ClaimRecord(
+        claim_id="clm_ob_1", topic_id="T_OB", vertical=DomainVertical.ML_AI_SYSTEMS,
+        status=EpistemicStatus.VERIFIED_CLAIM, contract_id="ctr_ob", target_baseline_id="clm_ob_base",
+        artifact_hash=cand_h, mechanism_canonical_key=sha256_hex("k1"), bottleneck_vec=deterministic_embed("b"),
+        mechanism_vec=deterministic_embed("c1"), mechanism_spec={}, ast_footprint_ops={"symbols": ["f.py::x"]},
+        statistics={"mean_delta": 0.08},
+        dag_epoch_read=ep0, dag_epoch_commit=0, evidence_mode=EvidenceMode.MEASURED_REAL,
+    )
+    dag.commit_verified_bundle(
+        c1, g1.lease_key, g1.fencing_token, payload, sig, vkey.key_id,
+        projection_payload={"title": "Confirmed Claim 1", "abstract": "confirmed", "vertical": "ML_AI_SYSTEMS"},
+    )
+    # Concurrent overlapping claim -> REBASING
+    g2 = leases.acquire_finisher_lease("clm_ob_base", "ctr_ob", "c2", "chr2")
+    c2 = ClaimRecord(
+        claim_id="clm_ob_2_rebase", topic_id="T_OB", vertical=DomainVertical.ML_AI_SYSTEMS,
+        status=EpistemicStatus.VERIFIED_CLAIM, contract_id="ctr_ob", target_baseline_id="clm_ob_base",
+        artifact_hash=cand_h, mechanism_canonical_key=sha256_hex("k2"), bottleneck_vec=deterministic_embed("b"),
+        mechanism_vec=deterministic_embed("c2"), mechanism_spec={}, ast_footprint_ops={"symbols": ["f.py::x"]},
+        statistics={"mean_delta": 0.09},
+        dag_epoch_read=ep0, dag_epoch_commit=0, evidence_mode=EvidenceMode.MEASURED_REAL,
+    )
+    r2 = dag.commit_verified_bundle(
+        c2, g2.lease_key, g2.fencing_token, payload, sig, vkey.key_id,
+        projection_payload={"title": "Unconfirmed Rebasing Claim", "abstract": "rebasing", "vertical": "ML_AI_SYSTEMS"},
+    )
+    assert r2.status == "REBASE_DISPATCHED"
+    projected = dag.project_pending_outbox(l0_a)
+    assert len(projected) == 1  # ONLY Confirmed Claim 1 was projected; REBASING claim did NOT leak!
+    assert all("Unconfirmed Rebasing" not in w.title for w in l0_a.list_works())
+
+    # 3. Strict hard_mute dispatch enforcement + fixed mode slot math
+    cluster = GAIASwarmCluster(state_dir=tmp_path / "mute_state", allow_fixture_promotion=True)
+    cluster.ingest_from_blob(ROOT / "storage_blob", materialize_top_n=1, allow_fixture_baseline=True)
+    ml_co = next(co for co in cluster.gmc.orchestrators.values() if co.vertical == DomainVertical.ML_AI_SYSTEMS)
+    ml_co.agent_count_mode = "fixed"
+    ml_co.fixed_agent_count = 4
+    s_slots, _ = ml_co.target_agent_slots()
+    assert s_slots == 4  # Exact fixed slot count (not clipped to 1!)
+    for tid in list(ml_co.owned_topics):
+        cluster.gmc.upsert_human_directive(tid, boost_weight=0.0, hard_mute=True)
+    assert ml_co.select_next_frontier_target() is None
+    assert ml_co.synthesize_scout_charter(control_epoch=1) is None
+
+    # 4. Cold-boot startup chaos canaries pass even with unreachable RemoteClusterPreFlightClient!
+    dead_pf_harness = CrossVerticalExecutionHarness(
+        preflight_provider=RemoteClusterPreFlightClient("http://127.0.0.1:19999"),
+        enforce_leases=True,
+    )
+    chaos = run_epistemic_chaos_canary_suite(dead_pf_harness)
+    assert chaos["all_passed"] is True and chaos["catch_rate"] == 1.0
+
+    # 5. Multi-page PDF 1.4 pagination on long manuscript
+    long_body = "\n".join(f"Line {i}: Empirical analysis of sparse attention scaling." for i in range(140))
+    pdf = render_latex_to_pdf_bytes("Multi-Page GAIA Manuscript", long_body)
+    assert pdf.startswith(b"%PDF-1.4") and b"%%EOF" in pdf
+    assert b"/Count 4" in pdf or b"/Count 3" in pdf or b"/Count 2" in pdf
+    assert b"-- Page 2 of " in pdf
+
+
+# =============================================================================
 # End-to-End Cluster & 3 Main Scripts Integration Tests
 # =============================================================================
 
 def test_end_to_end_autonomous_swarm_and_remote_harness(tmp_path: Path):
     async def _run() -> None:
-        # Spin up standalone Execution Harness HTTP server & Swarm Meta-Controller HTTP server
-        remote_harness = CrossVerticalExecutionHarness(enforce_leases=False)
-        h_server = HarnessHTTPServer(remote_harness, host="127.0.0.1", port=18765)
-        h_url = await h_server.start()
+        # Spin up standalone Execution Harness HTTP servers (worker + verifier) & Swarm Meta-Controller HTTP server
+        remote_worker = CrossVerticalExecutionHarness(
+            enforce_leases=False, trust_tier=TrustTier.UNTRUSTED_WORKER, enable_real_ml_executor=True
+        )
+        remote_verifier = CrossVerticalExecutionHarness(
+            enforce_leases=False, trust_tier=TrustTier.SEALED_VERIFIER, enable_real_ml_executor=True
+        )
+        w_server = HarnessHTTPServer(remote_worker, host="127.0.0.1", port=18765)
+        v_server = HarnessHTTPServer(remote_verifier, host="127.0.0.1", port=18768)
+        w_url = await w_server.start()
+        v_url = await v_server.start()
 
-        cluster = GAIASwarmCluster(state_dir=tmp_path / "cluster_state", remote_harness_url=h_url)
+        cluster = GAIASwarmCluster(
+            state_dir=tmp_path / "cluster_state",
+            remote_harness_url=w_url,
+            remote_verifier_url=v_url,
+            allow_fixture_promotion=True,
+            enable_real_ml_executor=True,
+        )
         mc_server = MetaControllerHTTPServer(cluster, host="127.0.0.1", port=18770)
         mc_url = await mc_server.start()
 
         try:
-            ingest = cluster.ingest_from_blob(ROOT / "storage_blob", materialize_top_n=1)
+            ingest = cluster.ingest_from_blob(
+                ROOT / "storage_blob", materialize_top_n=1, auto_reproduce=True, allow_fixture_baseline=True
+            )
             assert ingest["ingested_count"] == 6
             assert len(ingest["materialized_baseline_claims"]) == 6
 
-            # Steer via Meta-Controller HTTP API & spin up an extra parallel orchestrator
+            # Steer via Meta-Controller HTTP API & register remote worker/verifier nodes
             import aiohttp
             async with aiohttp.ClientSession() as session:
                 async with session.post(
@@ -485,7 +980,12 @@ def test_end_to_end_autonomous_swarm_and_remote_harness(tmp_path: Path):
                     assert resp.status == 200
                 async with session.post(
                     f"{mc_url}/v1/harnesses/register",
-                    json={"harness_id": "remote_node_1", "endpoint_url": h_url},
+                    json={
+                        "harness_id": "remote_node_1",
+                        "endpoint_url": w_url,
+                        "trust_tier": "UNTRUSTED_WORKER",
+                        "public_key_hex": remote_worker.telemetry_summary()["signer_public_key_hex"],
+                    },
                 ) as resp:
                     assert resp.status == 200
 
@@ -495,14 +995,16 @@ def test_end_to_end_autonomous_swarm_and_remote_harness(tmp_path: Path):
                 max_parallel_per_orchestrator=1,
             )
             assert cycle["branches_executed"] >= 5
+            assert cycle["canonical_verified_claims"] >= 1  # Real measured ML_AI_SYSTEMS claim promoted canonically!
             assert cycle["verified_claims"] >= 3
 
-            # Verify PDF manuscript & autonomous work were projected into CAS + Layer 0
+            # Verify PDF manuscript & autonomous works were projected via transactional outbox into CAS + Layer 0
             l0_swarm = [w for w in cluster.layer0.list_works() if w.source_origin == SourceOrigin.AUTONOMOUS_SWARM]
             assert len(l0_swarm) == cycle["verified_claims"]
         finally:
             await mc_server.stop()
-            await h_server.stop()
+            await v_server.stop()
+            await w_server.stop()
 
     asyncio.run(_run())
 
@@ -518,9 +1020,15 @@ def test_three_main_cli_scripts(tmp_path: Path):
         )
         assert "Usage:" in hp.stdout
 
-    # 1. Script 1: Universal Ingestion Engine Bash Script
+    # 1. Script 1: Universal Ingestion Engine Bash Script (with real reproduction + fixture fallback for non-ML verticals)
     p1 = subprocess.run(
-        [str(ROOT / "scripts" / "ingest_corpus.sh"), "--state-dir", str(state_dir), "--blob-path", str(ROOT / "storage_blob")],
+        [
+            str(ROOT / "scripts" / "ingest_corpus.sh"),
+            "--state-dir", str(state_dir),
+            "--blob-path", str(ROOT / "storage_blob"),
+            "--auto-reproduce",
+            "--allow-fixture-baseline",
+        ],
         capture_output=True, text=True, check=True,
     )
     out1 = json.loads(p1.stdout)
@@ -544,6 +1052,8 @@ def test_three_main_cli_scripts(tmp_path: Path):
             "--api-port", "0",
             "--agent-mode", "fixed",
             "--agents-per-orch", "1",
+            "--real-ml-executor",
+            "--allow-fixture-mode",
             "--steer", "TOPIC_ML_ATTENTION:4.0",
             "--direction", "Prioritize sparse attention & formal proofs",
         ],
@@ -551,4 +1061,5 @@ def test_three_main_cli_scripts(tmp_path: Path):
     )
     out2 = json.loads(p2.stdout)
     assert out2["cycles_executed"] == 1
+    assert out2["latest_cycle"]["canonical_verified_claims"] >= 1
     assert out2["latest_cycle"]["verified_claims"] >= 3

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import math
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
@@ -83,7 +85,7 @@ class GlobalMetaController:
         self._rng = np.random.default_rng(seed)
         self._lock = threading.RLock()
 
-        self.ledger = CreditQuotaLedger()
+        self.ledger = CreditQuotaLedger(db_path=dag.db_path)
         self.potential_engine = PriorityPotentialEngine(dag=dag, layer0=layer0)
         self.scaling_engine = ElasticScalingEngine()
         self.sds = SemanticDeduplicationService(
@@ -94,14 +96,137 @@ class GlobalMetaController:
 
         self.control_epoch: int = 0
         self.topology_epoch: int = 1
+        self.directive_revision: int = 0
         self.directives: dict[str, HumanDirective] = {}
         self.orchestrators: dict[str, CategoryOrchestrator] = {}
         self.topology_states: dict[str, OrchestratorTopologyState] = {}
         self.posteriors: dict[str, NIGPosterior] = {}
-        # Authoritative /ownership/topic/{topic_id} -> (orchestrator_id, ownership_epoch)
         self.topic_ownership: dict[str, tuple[str, int]] = {}
         self.vertical_cost_velocity: dict[DomainVertical, float] = {v: 1.0 for v in DomainVertical}
         self.connected_harnesses: dict[str, dict[str, Any]] = {}
+        self._init_cp_db()
+
+    def _cp_connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.dag.db_path), timeout=30.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_cp_db(self) -> None:
+        with self._lock, self._cp_connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS cp_meta_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    control_epoch INTEGER NOT NULL DEFAULT 0,
+                    topology_epoch INTEGER NOT NULL DEFAULT 1,
+                    directive_revision INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT OR IGNORE INTO cp_meta_state (id, control_epoch, topology_epoch, directive_revision) VALUES (1, 0, 1, 0);
+
+                CREATE TABLE IF NOT EXISTS cp_human_directives (
+                    directive_id TEXT PRIMARY KEY,
+                    operator_id TEXT NOT NULL,
+                    target_node_id TEXT NOT NULL,
+                    boost_weight REAL NOT NULL,
+                    hard_mute INTEGER NOT NULL DEFAULT 0,
+                    half_life_hours INTEGER NOT NULL DEFAULT 0,
+                    rationale TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    revoked_at REAL
+                );
+
+                CREATE TABLE IF NOT EXISTS cp_orchestrator_registry (
+                    orchestrator_id TEXT PRIMARY KEY,
+                    vertical TEXT NOT NULL,
+                    ownership_epoch INTEGER NOT NULL DEFAULT 1,
+                    owned_topics_json TEXT NOT NULL,
+                    agent_count_mode TEXT NOT NULL DEFAULT 'dynamic',
+                    fixed_agent_count INTEGER NOT NULL DEFAULT 2,
+                    nig_mu REAL NOT NULL DEFAULT 0.5,
+                    nig_kappa REAL NOT NULL DEFAULT 1.0,
+                    nig_alpha REAL NOT NULL DEFAULT 2.0,
+                    nig_beta REAL NOT NULL DEFAULT 1.0,
+                    pid_scout_fraction REAL NOT NULL DEFAULT 0.30,
+                    pid_integral_term REAL NOT NULL DEFAULT 0.0,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            ms = conn.execute("SELECT * FROM cp_meta_state WHERE id = 1").fetchone()
+            if ms:
+                self.control_epoch = int(ms["control_epoch"])
+                self.topology_epoch = int(ms["topology_epoch"])
+                self.directive_revision = int(ms["directive_revision"])
+            for r in conn.execute("SELECT * FROM cp_human_directives WHERE revoked_at IS NULL").fetchall():
+                d = HumanDirective(
+                    directive_id=r["directive_id"],
+                    operator_id=r["operator_id"],
+                    target_node_id=r["target_node_id"],
+                    boost_weight=float(r["boost_weight"]),
+                    hard_mute=bool(r["hard_mute"]),
+                    half_life_hours=int(r["half_life_hours"]),
+                    rationale=r["rationale"],
+                    created_at=float(r["created_at"]),
+                    revoked_at=r["revoked_at"],
+                )
+                self.directives[d.directive_id] = d
+            for r in conn.execute("SELECT * FROM cp_orchestrator_registry").fetchall():
+                oid = r["orchestrator_id"]
+                vert = DomainVertical(r["vertical"])
+                topics = set(json.loads(r["owned_topics_json"]))
+                co = CategoryOrchestrator(
+                    orchestrator_id=oid,
+                    vertical=vert,
+                    dag=self.dag,
+                    layer0=self.layer0,
+                    leases=self.leases,
+                    sds=self.sds,
+                    ledger=self.ledger,
+                    owned_topics=topics,
+                    agent_count_mode=r["agent_count_mode"],
+                    fixed_agent_count=int(r["fixed_agent_count"]),
+                )
+                co.ownership_epoch = int(r["ownership_epoch"])
+                co.pid.f_scout = float(r["pid_scout_fraction"])
+                co.pid.integral_term = float(r["pid_integral_term"])
+                self.orchestrators[oid] = co
+                self.topology_states[oid] = OrchestratorTopologyState(
+                    orchestrator_id=oid, vertical=vert.value, ownership_epoch=co.ownership_epoch, owned_topics=set(topics)
+                )
+                self.posteriors[oid] = NIGPosterior(
+                    mu=float(r["nig_mu"]), kappa=float(r["nig_kappa"]), alpha=float(r["nig_alpha"]), beta=float(r["nig_beta"])
+                )
+                for tid in topics:
+                    self.topic_ownership[tid] = (oid, co.ownership_epoch)
+
+    def _persist_orchestrator(self, oid: str) -> None:
+        co = self.orchestrators.get(oid)
+        post = self.posteriors.get(oid)
+        if co is None or post is None:
+            return
+        with self._cp_connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO cp_orchestrator_registry VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    oid, co.vertical.value, co.ownership_epoch, json.dumps(sorted(co.owned_topics)),
+                    co.agent_count_mode, co.fixed_agent_count, post.mu, post.kappa, post.alpha, post.beta,
+                    co.pid.f_scout, co.pid.integral_term, time.time(),
+                ),
+            )
+            conn.execute("COMMIT")
+
+    def _persist_meta_state(self) -> None:
+        with self._cp_connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE cp_meta_state SET control_epoch = ?, topology_epoch = ?, directive_revision = ? WHERE id = 1",
+                (self.control_epoch, self.topology_epoch, self.directive_revision),
+            )
+            conn.execute("COMMIT")
 
     # =========================================================================
     # Ownership & Orchestrator Fleet Management
@@ -124,23 +249,29 @@ class GlobalMetaController:
         min_agents: int = 1,
         max_agents: int = 8,
         initial_ncu_grant: float = 150.0,
+        transfer_ownership: bool = False,
     ) -> CategoryOrchestrator:
-        """Spin up a new Category Orchestrator for parallel research/topic steering."""
+        """Spin up a new Category Orchestrator; explicit transfer_ownership required to take already-owned topics."""
         with self._lock:
             oid = orchestrator_id or new_id(f"co_{vertical.value[:4].lower()}")
             assigned: set[str] = set()
+            touched_old: set[str] = set()
             for tid in (topics or []):
-                # Ensure topic exists in DAG
                 existing_topics = {t.topic_id for t in self.dag.list_topic_clusters()}
                 if tid not in existing_topics:
                     self.dag.upsert_topic_cluster(TopicCluster(topic_id=tid, vertical=vertical))
-                # Atomically claim or transfer ownership with bumped ownership_epoch
                 prev = self.topic_ownership.get(tid)
-                new_epoch = (prev[1] + 1) if prev else 1
-                if prev and prev[0] in self.orchestrators:
+                if prev and prev[0] in self.orchestrators and prev[0] != oid:
+                    if not transfer_ownership:
+                        raise ValueError(
+                            f"Topic '{tid}' is already owned by orchestrator '{prev[0]}'. "
+                            "Pass transfer_ownership=True for an audited ownership transfer."
+                        )
                     old_co = self.orchestrators[prev[0]]
                     old_co.owned_topics.discard(tid)
                     self.topology_states[prev[0]].owned_topics.discard(tid)
+                    touched_old.add(prev[0])
+                new_epoch = (prev[1] + 1) if prev else 1
                 self.topic_ownership[tid] = (oid, new_epoch)
                 assigned.add(tid)
 
@@ -171,11 +302,13 @@ class GlobalMetaController:
                 self.ledger.grant_epoch_credits(
                     self.control_epoch, oid, vertical, initial_ncu_grant, is_exploration_floor=True
                 )
-            # Update topic records in DAG
             for tid in assigned:
                 self.dag.upsert_topic_cluster(
                     TopicCluster(topic_id=tid, vertical=vertical, assigned_orchestrator_id=oid)
                 )
+            self._persist_orchestrator(oid)
+            for old_id in touched_old:
+                self._persist_orchestrator(old_id)
             return co
 
     def assign_unowned_topics(self) -> dict[str, str]:
@@ -225,13 +358,27 @@ class GlobalMetaController:
                 half_life_hours=half_life_hours,
                 rationale=rationale,
             )
+            self.directive_revision += 1
             self.directives[did] = directive
+            with self._cp_connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT OR REPLACE INTO cp_human_directives VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        did, operator_id, target_node_id, directive.boost_weight,
+                        1 if hard_mute else 0, half_life_hours, rationale, directive.created_at, None,
+                    ),
+                )
+                conn.execute("COMMIT")
+            self._persist_meta_state()
             potentials = self.potential_engine.compute_potentials(list(self.directives.values()))
             for co in self.orchestrators.values():
                 co.topic_phi_map = {t: potentials.get(t, 0.0) for t in co.owned_topics}
+                co.directive_revision = self.directive_revision
             return {
                 "accepted": True,
                 "directive_id": did,
+                "directive_revision": self.directive_revision,
                 "applied_control_epoch": self.control_epoch,
                 "post_push_potential_phi": potentials.get(target_node_id, 0.0),
             }
@@ -334,6 +481,9 @@ class GlobalMetaController:
                     if split_info:
                         splits_executed.append(split_info)
 
+            self._persist_meta_state()
+            for oid in self.orchestrators:
+                self._persist_orchestrator(oid)
             return {
                 "control_epoch": self.control_epoch,
                 "allocations": {k: round(v, 3) for k, v in allocations.items()},
@@ -382,6 +532,7 @@ class GlobalMetaController:
                 min_agents=src_co.min_agents,
                 max_agents=src_co.max_agents,
                 initial_ncu_grant=0.0,
+                transfer_ownership=True,
             )
             frac = len(plan.transfer_topics) / max(1, len(topics))
             transferred_ncu = self.ledger.transfer_on_split(
@@ -401,16 +552,64 @@ class GlobalMetaController:
                 "normalized_cut": plan.normalized_cut,
             }
 
-    def register_harness_node(self, harness_id: str, endpoint_url: str, verticals: list[str]) -> dict[str, Any]:
+    def register_harness_node(
+        self,
+        harness_id: str,
+        endpoint_url: str,
+        verticals: list[str],
+        trust_tier: str = "UNTRUSTED_WORKER",
+        public_key_hex: str = "",
+        signer_key_id: str = "",
+        evidence_modes: dict[str, str] | None = None,
+        ttl_s: float = 90.0,
+    ) -> dict[str, Any]:
+        """Capability-indexed Executor Fleet Registry (supports heterogeneous multi-machine routing & verifier isolation)."""
+        now = time.time()
         with self._lock:
             self.connected_harnesses[harness_id] = {
                 "harness_id": harness_id,
                 "endpoint_url": endpoint_url,
-                "verticals": verticals,
-                "last_heartbeat": time.time(),
+                "verticals": sorted(set(verticals)),
+                "trust_tier": trust_tier,
+                "public_key_hex": public_key_hex,
+                "signer_key_id": signer_key_id,
+                "evidence_modes": dict(evidence_modes or {}),
+                "last_heartbeat": now,
+                "expires_at": now + ttl_s,
                 "status": "CONNECTED",
             }
             return self.connected_harnesses[harness_id]
+
+    def select_harness_for_job(
+        self,
+        vertical: str,
+        trust_tier: str = "UNTRUSTED_WORKER",
+        require_measured: bool = False,
+    ) -> dict[str, Any] | None:
+        """Select a live, non-expired enrolled harness matching (vertical, trust_tier[, MEASURED_REAL])."""
+        now = time.time()
+        with self._lock:
+            candidates = [
+                h for h in self.connected_harnesses.values()
+                if h.get("expires_at", 0.0) > now
+                and h.get("trust_tier", "UNTRUSTED_WORKER") == trust_tier
+                and vertical in h.get("verticals", [])
+                and (
+                    not require_measured
+                    or h.get("evidence_modes", {}).get(vertical) == "MEASURED_REAL"
+                )
+            ]
+            if not candidates:
+                return None
+            # Prefer MEASURED_REAL over SIMULATION_FIXTURE, then freshest heartbeat
+            candidates.sort(
+                key=lambda h: (
+                    1 if h.get("evidence_modes", {}).get(vertical) == "MEASURED_REAL" else 0,
+                    h.get("last_heartbeat", 0.0),
+                ),
+                reverse=True,
+            )
+            return candidates[0]
 
     def cluster_status(self) -> dict[str, Any]:
         with self._lock:

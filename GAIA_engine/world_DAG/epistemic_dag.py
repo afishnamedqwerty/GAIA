@@ -24,7 +24,9 @@ from GAIA_engine.models import (
     EdgeKind,
     EpistemicStatus,
     EvaluationContract,
+    EvidenceMode,
     ExperimentRunRecord,
+    FixturePromotionBlockedError,
     OracleCycleViolationError,
     OracleExhaustedError,
     SignatureVerificationError,
@@ -193,7 +195,9 @@ class EpistemicDAG:
                     dag_epoch_commit INTEGER NOT NULL,
                     verifier_key_id TEXT,
                     verifier_signature TEXT,
-                    reproduction_divergence REAL
+                    reproduction_divergence REAL,
+                    evidence_mode TEXT NOT NULL DEFAULT 'SIMULATION_FIXTURE',
+                    provenance_json TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE INDEX IF NOT EXISTS idx_cl_topic_status ON claims (topic_id, status);
                 CREATE INDEX IF NOT EXISTS idx_cl_base_contract ON claims (target_baseline_id, contract_id, status);
@@ -211,7 +215,9 @@ class EpistemicDAG:
                     resource_telemetry_json TEXT NOT NULL,
                     harness_signature TEXT NOT NULL,
                     compute_cost_usd REAL NOT NULL DEFAULT 0.0,
-                    executed_epoch INTEGER NOT NULL
+                    executed_epoch INTEGER NOT NULL,
+                    evidence_mode TEXT NOT NULL DEFAULT 'SIMULATION_FIXTURE',
+                    provenance_json TEXT NOT NULL DEFAULT '{}'
                 );
 
                 CREATE TABLE IF NOT EXISTS dag_edges (
@@ -242,8 +248,32 @@ class EpistemicDAG:
                     published INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS durable_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    job_type TEXT NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    vertical TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    priority REAL NOT NULL DEFAULT 0.5,
+                    payload_json TEXT NOT NULL,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 3,
+                    parent_job_id TEXT,
+                    claimed_by TEXT,
+                    error_message TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_djobs_type_status ON durable_jobs (job_type, status, priority DESC);
                 """
             )
+            for tbl in ("claims", "experiment_runs"):
+                cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if "evidence_mode" not in cols:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN evidence_mode TEXT NOT NULL DEFAULT 'SIMULATION_FIXTURE'")
+                if "provenance_json" not in cols:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{{}}'")
             # Initialize active FDR epoch for every vertical
             for v in DomainVertical:
                 conn.execute(
@@ -463,35 +493,60 @@ class EpistemicDAG:
             ).fetchall()
             return frozenset(r["ancestor_hash"] for r in rows)
 
-    def assert_oracle_independence(self, candidate_hash: str, contract_id: str) -> bool:
-        """Invariant I2: O(1) indexed intersection check between A_ep*(cand) and A_ep*(O_c)."""
+    def assert_oracle_independence(
+        self, candidate_hash: str, contract_id: str, baseline_hash: str | None = None
+    ) -> bool:
+        """Invariant I2: O(1) fail-closed indexed intersection check between A_ep*(cand) and A_ep*(O_c)."""
         with self._lock, self._connect() as conn:
-            return self._assert_oracle_independence_tx(conn, candidate_hash, contract_id)
+            return self._assert_oracle_independence_tx(conn, candidate_hash, contract_id, baseline_hash=baseline_hash)
 
     def _assert_oracle_independence_tx(
-        self, conn: sqlite3.Connection, candidate_hash: str, contract_id: str
+        self, conn: sqlite3.Connection, candidate_hash: str, contract_id: str,
+        baseline_hash: str | None = None,
     ) -> bool:
+        """Fail-closed Invariant I2 check: requires registered contract AND registered artifacts."""
+        if not candidate_hash or not contract_id:
+            return False
         row = conn.execute(
             "SELECT oracle_root_artifact_hashes_json FROM evaluation_contracts WHERE contract_id = ?",
             (contract_id,),
         ).fetchone()
         if row is None:
-            return True
+            return False
+
+        cand_exists = conn.execute(
+            "SELECT is_foundational_runtime FROM artifacts WHERE artifact_hash = ?",
+            (candidate_hash,),
+        ).fetchone()
+        if cand_exists is None:
+            return False
+
+        check_hashes = [candidate_hash]
+        if baseline_hash:
+            base_exists = conn.execute(
+                "SELECT 1 FROM artifacts WHERE artifact_hash = ?",
+                (baseline_hash,),
+            ).fetchone()
+            if base_exists is None:
+                return False
+            check_hashes.append(baseline_hash)
+
         oracle_roots: list[str] = json.loads(row["oracle_root_artifact_hashes_json"])
         if not oracle_roots:
             return True
-        placeholders = ",".join("?" for _ in oracle_roots)
+        orac_ph = ",".join("?" for _ in oracle_roots)
+        cand_ph = ",".join("?" for _ in check_hashes)
         overlap = conn.execute(
             f"""
             SELECT 1
             FROM artifact_epistemic_ancestry cand_anc
             JOIN artifact_epistemic_ancestry orac_anc
               ON cand_anc.ancestor_hash = orac_anc.ancestor_hash
-            WHERE cand_anc.descendant_hash = ?
-              AND orac_anc.descendant_hash IN ({placeholders})
+            WHERE cand_anc.descendant_hash IN ({cand_ph})
+              AND orac_anc.descendant_hash IN ({orac_ph})
             LIMIT 1
             """,
-            (candidate_hash, *oracle_roots),
+            (*check_hashes, *oracle_roots),
         ).fetchone()
         return overlap is None
 
@@ -722,8 +777,9 @@ class EpistemicDAG:
         verifier_key_id: str,
         verifier_signature: str,
         repro_stats: dict[str, Any],
+        evidence_mode: EvidenceMode = EvidenceMode.MEASURED_REAL,
     ) -> int:
-        """Transition EXTERNAL_UNREPRODUCED -> VERIFIED_CLAIM or FALSIFIED_PATH after harness repro."""
+        """Transition EXTERNAL_UNREPRODUCED -> VERIFIED_CLAIM (if MEASURED) or FIXTURE_VERIFIED (if FIXTURE) or FALSIFIED_PATH."""
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -732,19 +788,25 @@ class EpistemicDAG:
                     raise KeyError(f"Unknown claim_id: {claim_id}")
                 epoch = self._next_epoch(conn)
                 if reproduced:
+                    target_status = (
+                        EpistemicStatus.FIXTURE_VERIFIED.value
+                        if evidence_mode == EvidenceMode.SIMULATION_FIXTURE
+                        else EpistemicStatus.VERIFIED_CLAIM.value
+                    )
                     conn.execute(
                         """
                         UPDATE claims
-                        SET status = 'VERIFIED_CLAIM',
+                        SET status = ?,
                             statistics_json = ?,
                             verifier_key_id = ?,
                             verifier_signature = ?,
+                            evidence_mode = ?,
                             dag_epoch_commit = ?
                         WHERE claim_id = ?
                         """,
-                        (json.dumps(repro_stats), verifier_key_id, verifier_signature, epoch, claim_id),
+                        (target_status, json.dumps(repro_stats), verifier_key_id, verifier_signature, evidence_mode.value, epoch, claim_id),
                     )
-                    ev_type = "BASELINE_REPRODUCED_VERIFIED"
+                    ev_type = "BASELINE_REPRODUCED_VERIFIED" if target_status == EpistemicStatus.VERIFIED_CLAIM.value else "BASELINE_FIXTURE_STAGED"
                 else:
                     conn.execute(
                         """
@@ -752,13 +814,14 @@ class EpistemicDAG:
                         SET status = 'FALSIFIED_PATH',
                             failure_taxonomy_json = ?,
                             statistics_json = ?,
+                            evidence_mode = ?,
                             dag_epoch_commit = ?
                         WHERE claim_id = ?
                         """,
-                        (json.dumps(["EXTERNAL_REPRODUCTION_FAILURE"]), json.dumps(repro_stats), epoch, claim_id),
+                        (json.dumps(["EXTERNAL_REPRODUCTION_FAILURE"]), json.dumps(repro_stats), evidence_mode.value, epoch, claim_id),
                     )
                     ev_type = "BASELINE_REPRODUCTION_FAILED"
-                delta = self._emit_outbox(conn, epoch, ev_type, row["topic_id"], {"claim_id": claim_id})
+                delta = self._emit_outbox(conn, epoch, ev_type, row["topic_id"], {"claim_id": claim_id, "evidence_mode": evidence_mode.value})
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -776,9 +839,17 @@ class EpistemicDAG:
         verifier_key_id: str,
         bypass_signature_check: bool = False,
         supersedes_baseline: bool = True,
+        allow_fixture_promotion: bool = False,
+        projection_payload: dict[str, Any] | None = None,
+        skip_holdout_increment: bool = False,
     ) -> CommitResult:
         """Optimistic MVCC Commit & AST-Orthogonality Rebase Triage (Subsystem 1 Section 4.2)."""
-        # Step 1: Stateless cryptographic Ed25519 verification outside DB transaction
+        if claim.evidence_mode == EvidenceMode.SIMULATION_FIXTURE and not allow_fixture_promotion:
+            raise FixturePromotionBlockedError(
+                "Canonical VERIFIED_CLAIM promotion blocked for SIMULATION_FIXTURE evidence_mode. "
+                "Use a measured executor or enable isolated fixture namespace."
+            )
+
         if not bypass_signature_check:
             pub = self.trusted_verifier_keys.get(verifier_key_id)
             if pub is None:
@@ -789,23 +860,33 @@ class EpistemicDAG:
 
         claim.verifier_key_id = verifier_key_id
         claim.verifier_signature = attestation_signature_hex
+        target_verified_status = (
+            EpistemicStatus.FIXTURE_VERIFIED
+            if claim.evidence_mode == EvidenceMode.SIMULATION_FIXTURE
+            else EpistemicStatus.VERIFIED_CLAIM
+        )
 
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                # Step 2: Invariant I4 (Fencing Token Validation)
+                # Step 2: Invariant I4 (Strict Equality Fencing Token Validation)
                 wm = conn.execute(
                     "SELECT * FROM lease_fencing_watermarks WHERE lease_key = ?", (lease_key,)
                 ).fetchone()
-                if wm is None or fencing_token < int(wm["max_fencing_token"]):
+                if wm is None or fencing_token != int(wm["max_fencing_token"]):
                     raise StaleFencingTokenError(
-                        f"Lease preempted: token {fencing_token} < watermark {wm['max_fencing_token'] if wm else 'NONE'}"
+                        f"Lease preempted or token mismatch: token {fencing_token} != watermark {wm['max_fencing_token'] if wm else 'NONE'}"
                     )
 
-                # Step 3: Invariant I2 (Oracle Independence)
-                if not self._assert_oracle_independence_tx(conn, claim.artifact_hash, claim.contract_id):
+                # Step 3: Invariant I2 (Fail-Closed Oracle Independence on Candidate + Baseline)
+                base_art = None
+                if claim.target_baseline_id:
+                    brow = conn.execute("SELECT artifact_hash FROM claims WHERE claim_id = ?", (claim.target_baseline_id,)).fetchone()
+                    if brow is not None:
+                        base_art = brow["artifact_hash"]
+                if not self._assert_oracle_independence_tx(conn, claim.artifact_hash, claim.contract_id, baseline_hash=base_art):
                     raise OracleCycleViolationError(
-                        f"Candidate artifact {claim.artifact_hash[:12]} shares epistemic ancestry with oracle"
+                        f"Candidate artifact {claim.artifact_hash[:12]} failed fail-closed Oracle Independence check"
                     )
 
                 # Step 4: Invariant I5 (Holdout Query Budget & Online FDR Accounting)
@@ -816,21 +897,22 @@ class EpistemicDAG:
                     raise KeyError(f"Unknown evaluation_contract: {claim.contract_id}")
                 used = int(contract_row["holdout_queries_used"])
                 budget = int(contract_row["holdout_query_budget"])
-                if contract_row["contract_status"] != "ACTIVE" or used >= budget:
-                    raise OracleExhaustedError(
-                        f"Sealed holdout exhausted ({used}/{budget}) for contract {claim.contract_id}"
+                if not skip_holdout_increment:
+                    if contract_row["contract_status"] != "ACTIVE" or used >= budget:
+                        raise OracleExhaustedError(
+                            f"Sealed holdout exhausted ({used}/{budget}) for contract {claim.contract_id}"
+                        )
+                    new_used = used + 1
+                    thresholdout_on = 1 if (new_used >= int(0.7 * budget)) else int(contract_row["thresholdout_active"])
+                    new_status = "ORACLE_EXHAUSTED" if new_used >= budget else "ACTIVE"
+                    conn.execute(
+                        """
+                        UPDATE evaluation_contracts
+                        SET holdout_queries_used = ?, thresholdout_active = ?, contract_status = ?
+                        WHERE contract_id = ?
+                        """,
+                        (new_used, thresholdout_on, new_status, claim.contract_id),
                     )
-                new_used = used + 1
-                thresholdout_on = 1 if (new_used >= int(0.7 * budget)) else int(contract_row["thresholdout_active"])
-                new_status = "ORACLE_EXHAUSTED" if new_used >= budget else "ACTIVE"
-                conn.execute(
-                    """
-                    UPDATE evaluation_contracts
-                    SET holdout_queries_used = ?, thresholdout_active = ?, contract_status = ?
-                    WHERE contract_id = ?
-                    """,
-                    (new_used, thresholdout_on, new_status, claim.contract_id),
-                )
                 conn.execute(
                     """
                     UPDATE vertical_fdr_epochs
@@ -852,7 +934,7 @@ class EpistemicDAG:
                         WHERE e.dst_claim_id = ?
                           AND e.kind = 'SUPERSEDES'
                           AND c.contract_id = ?
-                          AND c.status = 'VERIFIED_CLAIM'
+                          AND c.status IN ('VERIFIED_CLAIM', 'FIXTURE_VERIFIED')
                           AND c.dag_epoch_commit > ?
                         ORDER BY c.dag_epoch_commit ASC
                         """,
@@ -864,8 +946,7 @@ class EpistemicDAG:
                 claim.dag_epoch_commit = new_epoch
 
                 if not newer_sota_rows:
-                    # Case A: Clean fast-path commit
-                    claim.status = EpistemicStatus.VERIFIED_CLAIM
+                    claim.status = target_verified_status
                     self._insert_claim_row(conn, claim)
                     if claim.target_baseline_id:
                         self._insert_edge_tx(conn, claim.claim_id, claim.target_baseline_id, EdgeKind.DERIVES_FROM, new_epoch)
@@ -874,19 +955,22 @@ class EpistemicDAG:
                                 conn, claim.claim_id, claim.target_baseline_id, EdgeKind.SUPERSEDES, new_epoch
                             )
                             conn.execute(
-                                "UPDATE claims SET status = 'SUPERSEDED' WHERE claim_id = ? AND status = 'VERIFIED_CLAIM'",
+                                "UPDATE claims SET status = 'SUPERSEDED' WHERE claim_id = ? AND status IN ('VERIFIED_CLAIM', 'FIXTURE_VERIFIED')",
                                 (claim.target_baseline_id,),
                             )
                     delta = self._emit_outbox(
                         conn,
                         new_epoch,
-                        "CLAIM_VERIFIED",
+                        "CLAIM_VERIFIED" if target_verified_status == EpistemicStatus.VERIFIED_CLAIM else "CLAIM_FIXTURE_VERIFIED",
                         claim.topic_id,
                         {
                             "claim_id": claim.claim_id,
+                            "status": target_verified_status.value,
+                            "evidence_mode": claim.evidence_mode.value,
                             "target_baseline_id": claim.target_baseline_id,
                             "supersedes": supersedes_baseline,
                             "ast_footprint_ops": claim.ast_footprint_ops,
+                            "projection": projection_payload,
                         },
                     )
                     conn.execute("COMMIT")
@@ -900,8 +984,7 @@ class EpistemicDAG:
                         sota_assumptions=latest_sota.assumption_hashes,
                     )
                     if overlap.is_disjoint and overlap.assumptions_compatible:
-                        # Case B: Orthogonal SOTA — commit parallel VERIFIED_CLAIM + Compositional Merge
-                        claim.status = EpistemicStatus.VERIFIED_CLAIM
+                        claim.status = target_verified_status
                         self._insert_claim_row(conn, claim)
                         if claim.target_baseline_id:
                             self._insert_edge_tx(
@@ -913,9 +996,13 @@ class EpistemicDAG:
                             "COMPOSITIONAL_MERGE_REQUIRED",
                             claim.topic_id,
                             {
+                                "claim_id": claim.claim_id,
+                                "status": target_verified_status.value,
+                                "evidence_mode": claim.evidence_mode.value,
                                 "claim_a": latest_sota.claim_id,
                                 "claim_b": claim.claim_id,
                                 "contract_id": claim.contract_id,
+                                "projection": projection_payload,
                             },
                         )
                         conn.execute("COMMIT")
@@ -926,7 +1013,6 @@ class EpistemicDAG:
                             details={"orthogonal_with": latest_sota.claim_id},
                         )
                     else:
-                        # Case C: Overlapping footprint — REBASING + Head-to-Head Rebase Dispatch
                         claim.status = EpistemicStatus.REBASING
                         self._insert_claim_row(conn, claim)
                         delta = self._emit_outbox(
@@ -954,6 +1040,212 @@ class EpistemicDAG:
 
         self._notify_subscribers(delta)
         return result
+
+    def debit_contract_holdout_atomic(self, contract_id: str) -> tuple[bool, int, int, bool]:
+        """Atomically debit holdout_queries_used BEFORE sealed execution (counts retries & post-access failures)."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT holdout_queries_used, holdout_query_budget, contract_status FROM evaluation_contracts WHERE contract_id = ?",
+                    (contract_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return False, 0, 0, False
+                used = int(row["holdout_queries_used"])
+                budget = int(row["holdout_query_budget"])
+                if row["contract_status"] != "ACTIVE" or used >= budget:
+                    conn.execute("COMMIT")
+                    return False, used, budget, True
+                new_used = used + 1
+                thresh_on = new_used >= int(0.7 * budget)
+                new_st = "ORACLE_EXHAUSTED" if new_used >= budget else "ACTIVE"
+                conn.execute(
+                    "UPDATE evaluation_contracts SET holdout_queries_used = ?, thresholdout_active = ?, contract_status = ? WHERE contract_id = ?",
+                    (new_used, 1 if thresh_on else 0, new_st, contract_id),
+                )
+                conn.execute("COMMIT")
+                return True, new_used, budget, thresh_on
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def commit_operational_incident(self, claim: ClaimRecord, reason: str) -> CommitResult:
+        """Record non-scientific operational/tamper/exhaustion incidents as OPERATIONAL_BLOCKED."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                new_epoch = self._next_epoch(conn)
+                claim.status = EpistemicStatus.OPERATIONAL_BLOCKED
+                claim.dag_epoch_commit = new_epoch
+                if reason and reason not in claim.failure_taxonomy:
+                    claim.failure_taxonomy = tuple(list(claim.failure_taxonomy) + [reason])
+                self._insert_claim_row(conn, claim)
+                delta = self._emit_outbox(
+                    conn,
+                    new_epoch,
+                    "OPERATIONAL_INCIDENT",
+                    claim.topic_id,
+                    {"claim_id": claim.claim_id, "reason": reason},
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._notify_subscribers(delta)
+        return CommitResult(status="OPERATIONAL_BLOCKED", claim_id=claim.claim_id, dag_epoch=new_epoch)
+
+    def project_pending_outbox(self, layer0: Any, project_fixtures: bool = True) -> list[str]:
+        """Idempotent Transactional Outbox Projector: projects ONLY confirmed verified claims to Layer 0."""
+        projected_work_ids: list[str] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM dag_epoch_outbox WHERE published = 0 ORDER BY dag_epoch ASC"
+            ).fetchall()
+
+        for row in rows:
+            ev_type = row["event_type"]
+            payload = json.loads(row["payload_json"])
+            epoch = int(row["dag_epoch"])
+            proj = payload.get("projection")
+            status = payload.get("status")
+
+            should_project = (
+                proj is not None
+                and ev_type in ("CLAIM_VERIFIED", "CLAIM_FIXTURE_VERIFIED", "COMPOSITIONAL_MERGE_REQUIRED")
+                and (status == EpistemicStatus.VERIFIED_CLAIM.value or (project_fixtures and status == EpistemicStatus.FIXTURE_VERIFIED.value))
+            )
+            if should_project:
+                cw = layer0.project_autonomous_work(
+                    claim_id=payload["claim_id"],
+                    title=proj["title"],
+                    abstract=proj["abstract"],
+                    topic_id=row["topic_id"],
+                    vertical=DomainVertical(proj["vertical"]),
+                    manuscript_tex=proj.get("manuscript_tex", ""),
+                    code_files=proj.get("code_files", {}),
+                    metrics=proj.get("metrics", {}),
+                    cited_work_ids=proj.get("cited_work_ids", []),
+                    assumptions=proj.get("assumptions", []),
+                    status_tag=status,
+                    evidence_mode=payload.get("evidence_mode", EvidenceMode.SIMULATION_FIXTURE.value),
+                )
+                projected_work_ids.append(cw.canonical_work_id)
+
+            with self._lock, self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE dag_epoch_outbox SET published = 1 WHERE dag_epoch = ?", (epoch,))
+                conn.execute("COMMIT")
+
+        return projected_work_ids
+
+    def enqueue_job(
+        self,
+        job_type: str,
+        topic_id: str,
+        vertical: DomainVertical,
+        payload: dict[str, Any],
+        priority: float = 0.5,
+        parent_job_id: str | None = None,
+        job_id: str | None = None,
+    ) -> str:
+        jid = job_id or new_id(f"job_{job_type[:3].lower()}")
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO durable_jobs (
+                        job_id, job_type, topic_id, vertical, status, priority,
+                        payload_json, attempt_count, max_attempts, parent_job_id,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'PENDING', ?, ?, 0, 3, ?, ?, ?)
+                    """,
+                    (jid, job_type, topic_id, vertical.value, priority, json.dumps(payload), parent_job_id, now, now),
+                )
+                conn.execute("COMMIT")
+                return jid
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def claim_next_job(self, job_type: str, worker_id: str, vertical: DomainVertical | None = None) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if vertical is None:
+                    row = conn.execute(
+                        "SELECT * FROM durable_jobs WHERE job_type = ? AND status = 'PENDING' ORDER BY priority DESC, created_at ASC LIMIT 1",
+                        (job_type,),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT * FROM durable_jobs WHERE job_type = ? AND vertical = ? AND status = 'PENDING' ORDER BY priority DESC, created_at ASC LIMIT 1",
+                        (job_type, vertical.value),
+                    ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+                now = time.time()
+                conn.execute(
+                    "UPDATE durable_jobs SET status = 'RUNNING', claimed_by = ?, attempt_count = attempt_count + 1, updated_at = ? WHERE job_id = ?",
+                    (worker_id, now, row["job_id"]),
+                )
+                conn.execute("COMMIT")
+                return {
+                    "job_id": row["job_id"],
+                    "job_type": row["job_type"],
+                    "topic_id": row["topic_id"],
+                    "vertical": row["vertical"],
+                    "priority": float(row["priority"]),
+                    "payload": json.loads(row["payload_json"]),
+                    "parent_job_id": row["parent_job_id"],
+                    "attempt_count": int(row["attempt_count"]) + 1,
+                }
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def complete_job(self, job_id: str, status: str = "COMPLETED", error_message: str | None = None) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE durable_jobs SET status = ?, error_message = ?, updated_at = ? WHERE job_id = ?",
+                    (status, error_message, time.time(), job_id),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_jobs(self, job_type: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+        clauses, params = [], []
+        if job_type:
+            clauses.append("job_type = ?")
+            params.append(job_type)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(f"SELECT * FROM durable_jobs {where} ORDER BY created_at ASC", params).fetchall()
+            return [
+                {
+                    "job_id": r["job_id"],
+                    "job_type": r["job_type"],
+                    "topic_id": r["topic_id"],
+                    "vertical": r["vertical"],
+                    "status": r["status"],
+                    "priority": float(r["priority"]),
+                    "parent_job_id": r["parent_job_id"],
+                    "payload": json.loads(r["payload_json"]),
+                    "error_message": r["error_message"],
+                }
+                for r in rows
+            ]
 
     def commit_falsified_path(
         self,
@@ -1289,8 +1581,8 @@ class EpistemicDAG:
                     INSERT OR REPLACE INTO experiment_runs (
                         run_id, claim_id, contract_id, stage, artifact_hash, replicates_count,
                         signed_metric_series_json, invariant_report_json, resource_telemetry_json,
-                        harness_signature, compute_cost_usd, executed_epoch
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        harness_signature, compute_cost_usd, executed_epoch, evidence_mode, provenance_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         run.run_id,
@@ -1305,6 +1597,8 @@ class EpistemicDAG:
                         run.harness_signature,
                         run.compute_cost_usd,
                         run.executed_epoch,
+                        run.evidence_mode.value,
+                        json.dumps(run.provenance),
                     ),
                 )
                 conn.execute("COMMIT")
@@ -1427,8 +1721,9 @@ class EpistemicDAG:
                 mechanism_canonical_key, bottleneck_vec_json, mechanism_vec_json, mechanism_spec_json,
                 ast_footprint_ops_json, assumption_hashes_json, statistics_json, ablation_attribution_json,
                 failure_taxonomy_json, reopen_trigger_hashes_json, dag_epoch_read, dag_epoch_commit,
-                verifier_key_id, verifier_signature, reproduction_divergence
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                verifier_key_id, verifier_signature, reproduction_divergence,
+                evidence_mode, provenance_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 claim.claim_id,
@@ -1456,6 +1751,8 @@ class EpistemicDAG:
                 claim.verifier_key_id,
                 claim.verifier_signature,
                 claim.reproduction_divergence,
+                claim.evidence_mode.value,
+                json.dumps(claim.provenance),
             ),
         )
 
@@ -1487,6 +1784,8 @@ class EpistemicDAG:
             verifier_key_id=r["verifier_key_id"],
             verifier_signature=r["verifier_signature"],
             reproduction_divergence=r["reproduction_divergence"],
+            evidence_mode=EvidenceMode(r["evidence_mode"]) if "evidence_mode" in r.keys() and r["evidence_mode"] else EvidenceMode.SIMULATION_FIXTURE,
+            provenance=json.loads(r["provenance_json"]) if "provenance_json" in r.keys() and r["provenance_json"] else {},
         )
 
     @staticmethod

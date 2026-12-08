@@ -9,6 +9,7 @@ from GAIA_engine.models import (
     ClaimRecord,
     DomainVertical,
     EpistemicStatus,
+    EvidenceMode,
     new_id,
     sha256_hex,
 )
@@ -53,6 +54,26 @@ class Subsys1LeaseAdapter:
             contract_id=charter.evaluation_contract_id,
             mechanism_cluster_id=cluster_id,
             charter_id=charter.charter_id,
+            baseline_artifact_hash=charter.baseline_artifact_hash,
+        )
+        return grant.lease_id, grant.lease_key, grant.fencing_token
+
+    async def transfer_to_verifier(
+        self,
+        finisher_lease_id: str,
+        finisher_fencing_token: int,
+        bundle_digest: str,
+        candidate_artifact_hash: str,
+        baseline_artifact_hash: str,
+        contract_id: str,
+    ) -> tuple[str, str, int]:
+        grant = self.leases.transfer_lease_to_verifier(
+            finisher_lease_id=finisher_lease_id,
+            finisher_fencing_token=finisher_fencing_token,
+            bundle_digest=bundle_digest,
+            candidate_artifact_hash=candidate_artifact_hash,
+            baseline_artifact_hash=baseline_artifact_hash,
+            contract_id=contract_id,
         )
         return grant.lease_id, grant.lease_key, grant.fencing_token
 
@@ -198,8 +219,8 @@ class Subsys3StatGateAdapter:
         )
 
     async def reserve_holdout_query(self, contract_id: str) -> tuple[bool, bool]:
-        allowed, use_thresh, _ = self.engine.vault.reserve_query(contract_id)
-        return allowed, use_thresh
+        """Atomically debit holdout budget BEFORE sealed execution across Vault and Layer 1."""
+        return self.engine.reserve_and_debit_holdout_before_access(contract_id)
 
     async def commit_elond_verdict(
         self,
@@ -224,6 +245,7 @@ class Subsys3StatGateAdapter:
             finisher_reported_se=finisher_se,
             resource_metrics=sealed_run.resource_vector,
             is_head_to_head_rebase=is_rebase,
+            holdout_already_debited=True,
         )
         return SAVIGateResult(
             verdict=EpistemicVerdict(dec.verdict),
@@ -235,14 +257,36 @@ class Subsys3StatGateAdapter:
             elond_test_index_k=dec.elond_test_index_k,
             elond_alpha_k=dec.elond_alpha_k,
             pareto_supersedes=dec.pareto_supersedes_baseline,
+            thresholdout_active=dec.thresholdout_active,
         )
 
 
 class Subsys1DAGCommitAdapter:
-    def __init__(self, dag: EpistemicDAG, layer0: Layer0Lakehouse, ingest_falsified: bool = True):
+    def __init__(
+        self,
+        dag: EpistemicDAG,
+        layer0: Layer0Lakehouse,
+        ingest_falsified: bool = True,
+        allow_fixture_promotion: bool = False,
+    ):
         self.dag = dag
         self.layer0 = layer0
         self.ingest_falsified = ingest_falsified
+        self.allow_fixture_promotion = allow_fixture_promotion
+
+    async def stage_candidate_artifact(self, bundle: FinisherBundle) -> None:
+        """Stage candidate code artifact + parent ancestry in CAS and Layer 1 BEFORE Oracle Independence & Verifier checks."""
+        _, code_uri = self.layer0.cas.put_bytes(bundle.final_patch.encode("utf-8"), namespace="code", ext="patch")
+        self.dag.register_artifact_with_ancestry(
+            ArtifactRecord(
+                artifact_hash=bundle.final_artifact_hash,
+                kind=ArtifactKind.CODE_REPO,
+                storage_uri=code_uri,
+                lockfile_hash=bundle.lockfile_hash,
+                ast_footprint_manifest={"symbols": list(bundle.mechanism.ast_targets)},
+                parent_hashes=bundle.parent_artifact_hashes,
+            )
+        )
 
     async def get_transitive_artifact_lineage(self, artifact_hash: str) -> frozenset[str]:
         return self.dag.get_transitive_artifact_lineage(artifact_hash)
@@ -333,6 +377,42 @@ class Subsys1DAGCommitAdapter:
         )
         self.dag.commit_stalled_or_conjecture(claim, EpistemicStatus.UNDERDETERMINED_STALLED)
 
+    async def commit_operational_incident(
+        self,
+        charter: CharterPacket,
+        reason: str,
+        stats: dict[str, Any],
+        mechanism: MechanismSpec | None = None,
+    ) -> None:
+        art_hash = sha256_hex(f"incident:{charter.charter_id}:{reason}")
+        self.dag.register_artifact_with_ancestry(
+            ArtifactRecord(
+                artifact_hash=art_hash,
+                kind=ArtifactKind.EXEC_TRACE,
+                storage_uri=f"cas://incidents/{charter.charter_id}.json",
+                parent_hashes=(charter.baseline_artifact_hash,),
+            )
+        )
+        claim = ClaimRecord(
+            claim_id=new_id("clm"),
+            topic_id=charter.topic_id,
+            vertical=DomainVertical(charter.vertical),
+            status=EpistemicStatus.OPERATIONAL_BLOCKED,
+            contract_id=charter.evaluation_contract_id,
+            target_baseline_id=charter.target_baseline_claim_id,
+            artifact_hash=art_hash,
+            mechanism_canonical_key=sha256_hex(f"incident|{charter.charter_id}"),
+            bottleneck_vec=mechanism.bottleneck_vec if mechanism else [0.0] * 768,
+            mechanism_vec=mechanism.mechanism_vec if mechanism else [0.0] * 768,
+            mechanism_spec={"reason": reason},
+            assumption_hashes=tuple(sorted(charter.active_assumption_hashes)),
+            statistics=stats,
+            failure_taxonomy=(reason,),
+            dag_epoch_read=charter.dag_epoch_read,
+            dag_epoch_commit=0,
+        )
+        self.dag.commit_operational_incident(claim, reason)
+
     async def get_superseding_claim(self, claim_id: str, since_epoch: int) -> dict[str, Any] | None:
         cl = self.dag.get_superseding_claim(claim_id, since_epoch)
         if cl is None:
@@ -344,7 +424,7 @@ class Subsys1DAGCommitAdapter:
         }
 
     async def commit_attestation(self, attestation: VerifierAttestation, bundle: FinisherBundle) -> tuple[str, int]:
-        # Store code artifact & PDF manuscript artifact in CAS and register ancestry
+        # Stage immutable code, lockfile, and PDF bytes into CAS before Layer 1 commit
         _, code_uri = self.layer0.cas.put_bytes(bundle.final_patch.encode("utf-8"), namespace="code", ext="patch")
         self.dag.register_artifact_with_ancestry(
             ArtifactRecord(
@@ -368,13 +448,28 @@ class Subsys1DAGCommitAdapter:
                 )
             )
 
+        ev_mode = EvidenceMode(bundle.evidence_mode) if bundle.evidence_mode in EvidenceMode._value2member_map_ else EvidenceMode.SIMULATION_FIXTURE
+        stats_payload: dict[str, Any] = {
+            "n_rep": attestation.sealed_savi.replicates,
+            "alpha_k": attestation.sealed_savi.elond_alpha_k,
+            "thresholdout_active": attestation.sealed_savi.thresholdout_active,
+        }
+        # Zero-Feedback Confinement: do not expose raw sealed mean/e-value if Thresholdout DP is active
+        if not attestation.sealed_savi.thresholdout_active:
+            stats_payload.update(
+                {
+                    "e_value": attestation.sealed_savi.e_value if attestation.sealed_savi.e_value < 1e12 else 1e12,
+                    "cs_lo": attestation.sealed_savi.cs_lower,
+                    "cs_hi": attestation.sealed_savi.cs_upper,
+                    "mean_delta": attestation.sealed_savi.effect_mean,
+                }
+            )
+
         claim = ClaimRecord(
             claim_id=new_id("clm"),
             topic_id=bundle.topic_id,
             vertical=DomainVertical(bundle.vertical),
-            status=EpistemicStatus.VERIFIED_CLAIM
-            if attestation.verdict == EpistemicVerdict.VERIFIED_CLAIM
-            else EpistemicStatus.FALSIFIED_PATH,
+            status=EpistemicStatus.VERIFIED_CLAIM,
             contract_id=bundle.evaluation_contract_id,
             target_baseline_id=bundle.target_baseline_claim_id,
             artifact_hash=bundle.final_artifact_hash,
@@ -393,14 +488,7 @@ class Subsys1DAGCommitAdapter:
             },
             ast_footprint_ops={"symbols": list(bundle.mechanism.ast_targets), "interfaces": [], "params": []},
             assumption_hashes=tuple(sorted(bundle.active_assumption_hashes)),
-            statistics={
-                "e_value": attestation.sealed_savi.e_value if attestation.sealed_savi.e_value < 1e12 else 1e12,
-                "cs_lo": attestation.sealed_savi.cs_lower,
-                "cs_hi": attestation.sealed_savi.cs_upper,
-                "mean_delta": attestation.sealed_savi.effect_mean,
-                "n_rep": attestation.sealed_savi.replicates,
-                "alpha_k": attestation.sealed_savi.elond_alpha_k,
-            },
+            statistics=stats_payload,
             ablation_attribution=bundle.ablation_report,
             failure_taxonomy=attestation.failure_taxonomy,
             reopen_trigger_hashes=tuple(sorted(bundle.active_assumption_hashes | {bundle.target_baseline_claim_id})),
@@ -409,44 +497,76 @@ class Subsys1DAGCommitAdapter:
             verifier_key_id=attestation.verifier_key_id,
             verifier_signature=attestation.ed25519_signature,
             reproduction_divergence=attestation.reproduction_divergence,
+            evidence_mode=ev_mode,
+            provenance={
+                "bundle_digest": bundle.bundle_digest,
+                "lockfile_hash": bundle.lockfile_hash,
+                "manuscript_pdf_hash": pdf_hash,
+                "executor_id": getattr(bundle.fullset_run, "executor_id", ""),
+            },
         )
 
+        v_key = bundle.verifier_lease_key or bundle.lease_key
+        v_token = bundle.verifier_fencing_token or bundle.fencing_token
+
         if attestation.verdict == EpistemicVerdict.VERIFIED_CLAIM:
+            cited = [bundle.source_layer0_work_id] if bundle.source_layer0_work_id else []
+            projection_payload = {
+                "title": f"Autonomous Discovery: {bundle.mechanism.causal_hypothesis[:96]}",
+                "abstract": bundle.mechanism.intervention_plan,
+                "vertical": bundle.vertical,
+                "manuscript_tex": bundle.manuscript_tex,
+                "code_files": {
+                    "intervention.patch": bundle.final_patch,
+                    "lockfile.txt": bundle.lockfile_content or f"lock={bundle.lockfile_hash}",
+                },
+                "metrics": {"mean_delta": stats_payload.get("mean_delta", 0.0)},
+                "cited_work_ids": cited,
+                "assumptions": [{"hash": h} for h in sorted(bundle.active_assumption_hashes)],
+            }
             res = self.dag.commit_verified_bundle(
                 claim=claim,
-                lease_key=bundle.lease_key,
-                fencing_token=bundle.fencing_token,
+                lease_key=v_key,
+                fencing_token=v_token,
                 attestation_payload=attestation.canonical_payload,
                 attestation_signature_hex=attestation.ed25519_signature,
                 verifier_key_id=attestation.verifier_key_id,
                 supersedes_baseline=attestation.sealed_savi.pareto_supersedes,
+                allow_fixture_promotion=self.allow_fixture_promotion,
+                projection_payload=projection_payload,
+                skip_holdout_increment=True,  # Already atomically debited before sealed execution!
             )
-            # Project autonomous verified discovery back into Layer 0 (Subsystem 1 Section 2.1 #5)
-            cited = [bundle.source_layer0_work_id] if bundle.source_layer0_work_id else []
-            self.layer0.project_autonomous_work(
-                claim_id=res.claim_id,
-                title=f"Autonomous Discovery: {bundle.mechanism.causal_hypothesis[:96]}",
-                abstract=bundle.mechanism.intervention_plan,
-                topic_id=bundle.topic_id,
-                vertical=DomainVertical(bundle.vertical),
-                manuscript_tex=bundle.manuscript_tex,
-                code_files={"intervention.patch": bundle.final_patch, "pyproject.toml": f"lock = '{bundle.lockfile_hash}'"},
-                metrics={"mean_delta": attestation.sealed_savi.effect_mean},
-                cited_work_ids=cited,
-                assumptions=[{"hash": h} for h in sorted(bundle.active_assumption_hashes)],
-                status_tag="VERIFIED_CLAIM",
-            )
+            # Idempotent Transactional Outbox Projection: projects ONLY confirmed VERIFIED/FIXTURE_VERIFIED (never REBASING!)
+            self.dag.project_pending_outbox(self.layer0, project_fixtures=self.allow_fixture_promotion)
+            # Reflect actual committed status (e.g. FIXTURE_VERIFIED if fixture mode)
+            committed = self.dag.get_claim(res.claim_id)
+            if committed is not None and committed.status == EpistemicStatus.FIXTURE_VERIFIED:
+                attestation.verdict = EpistemicVerdict.FIXTURE_VERIFIED
             return res.claim_id, res.dag_epoch
 
-        res = self.dag.commit_falsified_path(claim, lease_key=bundle.lease_key, fencing_token=bundle.fencing_token)
+        # Operational failures & Oracle exhaustion -> OPERATIONAL_BLOCKED (never scientific FALSIFIED_PATH!)
+        if attestation.verdict in (EpistemicVerdict.OPERATIONAL_BLOCKED, EpistemicVerdict.ORACLE_EXHAUSTED):
+            reason = attestation.failure_taxonomy[0] if attestation.failure_taxonomy else attestation.verdict.value
+            res = self.dag.commit_operational_incident(claim, reason)
+            return res.claim_id, res.dag_epoch
+
+        if attestation.verdict == EpistemicVerdict.UNDERDETERMINED_STALLED:
+            res = self.dag.commit_stalled_or_conjecture(claim, EpistemicStatus.UNDERDETERMINED_STALLED)
+            return res.claim_id, res.dag_epoch
+
+        # Scientific FALSIFIED_PATH honors ingest_falsified flag consistently!
+        if not self.ingest_falsified:
+            return claim.claim_id, self.dag.current_epoch()
+        res = self.dag.commit_falsified_path(claim, lease_key=v_key, fencing_token=v_token)
         return res.claim_id, res.dag_epoch
 
 
 class InMemorySwarmEventBus:
-    """Async event bus routing sibling charters, Finisher checkpoints, and Verifier bundles."""
+    """Durable-backed Event Bus persisting branch forks, child charters, and stage handoffs into Layer 1 durable_jobs."""
 
-    def __init__(self, gmc: GlobalMetaController | None = None):
+    def __init__(self, gmc: GlobalMetaController | None = None, dag: EpistemicDAG | None = None):
         self.gmc = gmc
+        self.dag = dag or (gmc.dag if gmc is not None else None)
         self.finisher_queue: asyncio.Queue[tuple[CharterPacket, ScoutCheckpoint, str, str, int]] = asyncio.Queue()
         self.verifier_queue: asyncio.Queue[FinisherBundle] = asyncio.Queue()
         self.sibling_events: list[dict[str, Any]] = []
@@ -460,15 +580,40 @@ class InMemorySwarmEventBus:
             "ast_targets": list(spec.ast_targets),
         }
         self.sibling_events.append(evt)
+        vert = DomainVertical.ML_AI_SYSTEMS
         if self.gmc is not None:
             owner = self.gmc.topic_ownership.get(topic_id)
             if owner and owner[0] in self.gmc.orchestrators:
-                self.gmc.orchestrators[owner[0]].propose_sibling_charter(evt)
+                co = self.gmc.orchestrators[owner[0]]
+                co.propose_sibling_charter(evt)
+                vert = co.vertical
+        if self.dag is not None:
+            self.dag.enqueue_job(
+                job_type="SIBLING_PROPOSAL",
+                topic_id=topic_id,
+                vertical=vert,
+                payload=evt,
+                priority=0.7,
+                parent_job_id=parent_charter_id,
+            )
 
     async def publish_child_charter(self, topic_id: str, parent_charter_id: str, critique: str) -> None:
-        self.child_charter_events.append(
-            {"topic_id": topic_id, "parent_charter_id": parent_charter_id, "critique": critique}
-        )
+        evt = {"topic_id": topic_id, "parent_charter_id": parent_charter_id, "critique": critique}
+        self.child_charter_events.append(evt)
+        vert = DomainVertical.ML_AI_SYSTEMS
+        if self.gmc is not None:
+            owner = self.gmc.topic_ownership.get(topic_id)
+            if owner and owner[0] in self.gmc.orchestrators:
+                vert = self.gmc.orchestrators[owner[0]].vertical
+        if self.dag is not None:
+            self.dag.enqueue_job(
+                job_type="MAJOR_PIVOT",
+                topic_id=topic_id,
+                vertical=vert,
+                payload=evt,
+                priority=0.8,
+                parent_job_id=parent_charter_id,
+            )
 
     async def enqueue_finisher(
         self, charter: CharterPacket, checkpoint: ScoutCheckpoint, lease_id: str, lease_key: str, fencing_token: int

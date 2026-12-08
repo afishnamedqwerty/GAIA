@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 import math
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
@@ -83,14 +86,24 @@ class GateDecision:
     pareto_supersedes_baseline: bool = False
     reproduction_divergence: float = 0.0
     s3_enclave_signature: str = ""
+    thresholdout_active: bool = False
+
+    def confined_verdict_only(self) -> dict[str, Any]:
+        """Zero-Feedback Confinement view safe for untrusted Scout/Finisher pods (<=1.58 bits)."""
+        return {
+            "verdict_id": self.verdict_id,
+            "verdict": self.verdict,
+            "s3_enclave_signature": self.s3_enclave_signature,
+        }
 
 
 class StatisticalGatingEngine:
-    """Subsystem 3: Cross-Vertical Statistical Gating & Holdout Protection Engine (S3-SGHP)."""
+    """Subsystem 3: Durable Cross-Vertical Statistical Gating & Holdout Protection Engine (S3-SGHP)."""
 
     def __init__(
         self,
         dag: EpistemicDAG | None = None,
+        db_path: str | Path | None = None,
         alpha_global: float = 0.01,
         vertical_weights: dict[DomainVertical, float] | None = None,
         enclave_key: Ed25519KeyPair | None = None,
@@ -102,8 +115,12 @@ class StatisticalGatingEngine:
         tau_evoi: float = 0.005,
     ):
         self.dag = dag
-        self.elond = PartitionedELondController(alpha_global=alpha_global, vertical_weights=vertical_weights)
-        self.vault = HoldoutVault()
+        resolved_db = Path(db_path) if db_path is not None else (dag.db_path if dag is not None else None)
+        self.db_path = resolved_db
+        self.elond = PartitionedELondController(
+            alpha_global=alpha_global, vertical_weights=vertical_weights, db_path=resolved_db
+        )
+        self.vault = HoldoutVault(db_path=resolved_db)
         self.enclave_key = enclave_key or Ed25519KeyPair.from_seed("s3_sghp_enclave_v1", "gaia-s3-enclave-seed")
         self.rho_promo = rho_promo
         self.alpha_futility = alpha_futility
@@ -115,6 +132,53 @@ class StatisticalGatingEngine:
         self._lock = threading.RLock()
         self._checkpoints: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.audit_log: list[dict[str, Any]] = []
+        if self.db_path is not None:
+            self._init_audit_tables()
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self.db_path is not None
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_audit_tables(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS s3_eprocess_checkpoints (
+                    charter_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    component_key TEXT NOT NULL,
+                    prev_half_width REAL,
+                    prev_replicates INTEGER NOT NULL DEFAULT 0,
+                    consecutive_stalls INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (charter_id, stage, component_key)
+                );
+                CREATE TABLE IF NOT EXISTS s3_gate_verdict_audit_log (
+                    verdict_id TEXT PRIMARY KEY,
+                    charter_id TEXT NOT NULL,
+                    contract_id TEXT NOT NULL,
+                    vertical TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    elond_k INTEGER,
+                    elond_alpha REAL,
+                    observed_e REAL,
+                    cs_lo REAL,
+                    cs_hi REAL,
+                    sig TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                """
+            )
+            for r in conn.execute("SELECT * FROM s3_eprocess_checkpoints").fetchall():
+                self._checkpoints[(r["charter_id"], r["stage"], r["component_key"])] = {
+                    "prev_half_width": r["prev_half_width"],
+                    "prev_replicates": int(r["prev_replicates"]),
+                    "consecutive_stalls": int(r["consecutive_stalls"]),
+                }
 
     def _sign_decision(self, payload: dict[str, Any]) -> str:
         return self.enclave_key.sign_hex(canonical_json_bytes(payload))
@@ -158,9 +222,10 @@ class StatisticalGatingEngine:
                 diagnostic_codes=codes,
             )
 
-        passed_attr = (attr_ratio >= self.gamma_attr) and (mech_res.cs_lower > 0.0 or mech_res.mean_delta > 0.0 and n <= 5)
+        # Audit fix: remove small-sample positive-mean exception; require anytime-valid CS lower bound > 0
+        passed_attr = (attr_ratio >= self.gamma_attr) and (mech_res.cs_lower > 0.0)
         if not passed_attr:
-            codes.append("ABLATION_ATTRIBUTION_WEAK")
+            codes.append("ABLATION_ATTRIBUTION_UNCERTAIN_OR_WEAK")
 
         # Component Parsimony (Leave-One-Out marginal contribution)
         prune_list: list[str] = []
@@ -334,6 +399,14 @@ class StatisticalGatingEngine:
                 "prev_replicates": n_replicates,
                 "consecutive_stalls": stalls,
             }
+            if self.db_path is not None:
+                with self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO s3_eprocess_checkpoints VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (charter_id, stage, "PRIMARY", half_width, n_replicates, stalls, time.time()),
+                    )
+                    conn.execute("COMMIT")
 
         if stalls >= 2:
             reasons.append(f"VARIANCE_CONTRACTION_STALL:eta={eta_r:.3f}")
@@ -440,6 +513,16 @@ class StatisticalGatingEngine:
         diag.extend(adapted.diagnostic_notes)
         res = adapted.primary_result
 
+        if adapted.incomplete_endpoints:
+            return self._finalize_decision(
+                verdict_id, charter_id, contract_id, obs.vertical, stage,
+                verdict="INCONCLUSIVE",
+                log_e_pos=0.0, log_e_neg=0.0, e_val=1.0,
+                cs_lo=res.cs_lower, cs_hi=res.cs_upper, mean_d=res.mean_delta, reps=res.replicates,
+                continue_refinement=True,
+                diag=diag,
+            )
+
         # Formal Math binary shortcut
         if obs.vertical == DomainVertical.FORMAL_MATH_PROOFS:
             if math.isinf(res.e_efficacy):
@@ -524,6 +607,18 @@ class StatisticalGatingEngine:
     # 5. Zero-Context Verifier Enclave Certification (Six Conjunctive Gates)
     # =========================================================================
 
+    def reserve_and_debit_holdout_before_access(self, contract_id: str) -> tuple[bool, bool]:
+        """Atomically debit holdout query BEFORE sealed execution across both Vault and Layer 1 contract."""
+        vault_ok, use_thresh, _ = self.vault.reserve_query(contract_id, debit_immediately=True)
+        if not vault_ok:
+            return False, True
+        if self.dag is not None:
+            dag_ok, _, _, dag_thresh = self.dag.debit_contract_holdout_atomic(contract_id)
+            if not dag_ok:
+                return False, True
+            use_thresh = use_thresh or dag_thresh
+        return True, use_thresh
+
     def certify_verifier_verdict(
         self,
         charter_id: str,
@@ -539,16 +634,17 @@ class StatisticalGatingEngine:
         ablation_passed: bool = True,
         is_head_to_head_rebase: bool = False,
         family_override: EProcessFamily | None = None,
+        holdout_already_debited: bool = False,
     ) -> GateDecision:
         verdict_id = new_id("vcert")
         diag: list[str] = []
 
-        # Gate 1: Oracle Independence Invariant
+        # Gate 1: Fail-Closed Oracle Independence Invariant (operational security incident, NOT scientific falsification!)
         if self.dag is not None and not self.dag.assert_oracle_independence(candidate_artifact_hash, contract_id):
             diag.append("SECURITY_VIOLATION:ORACLE_LINEAGE_CONTAMINATION")
             return self._finalize_decision(
                 verdict_id, charter_id, contract_id, obs.vertical, "VERIFIER_SEALED",
-                verdict=EpistemicStatus.FALSIFIED_PATH.value,
+                verdict=EpistemicStatus.OPERATIONAL_BLOCKED.value,
                 log_e_pos=-700.0, log_e_neg=700.0, e_val=0.0,
                 cs_lo=-1.0, cs_hi=0.0, mean_d=0.0, reps=len(obs.paired_deltas),
                 diag=diag,
@@ -565,12 +661,13 @@ class StatisticalGatingEngine:
                 diag=diag,
             )
 
-        # Gate 3: Sealed Holdout Vault Query & Thresholdout Guard
+        # Gate 3: Reusable DP Holdout Vault (Thresholdout + Renyi DP)
         holdout_raw_mean = float(np.mean(obs.paired_deltas)) if obs.paired_deltas else 0.0
         vault_res = self.vault.evaluate_holdout_query(
             contract_id=contract_id,
             val_mean_delta=finisher_reported_mean,
             holdout_mean_delta=holdout_raw_mean,
+            already_debited=holdout_already_debited,
         )
         if not vault_res["allowed"]:
             diag.append(vault_res.get("error", "ORACLE_EXHAUSTED"))
@@ -583,18 +680,53 @@ class StatisticalGatingEngine:
             )
 
         dp_margin = float(vault_res.get("dp_margin", 0.0))
+        thresh_active = bool(vault_res.get("thresholdout_active", False))
         effective_rope = rope_delta_min + dp_margin
 
-        # Evaluate vertical-adapted e-process on sealed observations at vertical's current alpha_k
+        # When Thresholdout is active, center observations on the DP-released estimate so
+        # the e-process and CS strictly reflect the privatized Thresholdout release!
+        eval_obs = obs
+        if thresh_active and obs.paired_deltas and obs.vertical != DomainVertical.FORMAL_MATH_PROOFS:
+            shift = float(vault_res["released_delta"]) - holdout_raw_mean
+            eval_obs = VerticalObservationBundle(
+                vertical=obs.vertical,
+                paired_deltas=[d + shift for d in obs.paired_deltas],
+                ood_deltas=[d + shift for d in obs.ood_deltas],
+                cluster_ids=list(obs.cluster_ids),
+                surrogate_deltas=list(obs.surrogate_deltas),
+                surrogate_indep_mean=obs.surrogate_indep_mean,
+                surrogate_indep_n=obs.surrogate_indep_n,
+                surrogate_indep_var=obs.surrogate_indep_var,
+                plate_controls=list(obs.plate_controls),
+                quantile_indicators=dict(obs.quantile_indicators),
+                require_ood=obs.require_ood,
+                require_quantiles=obs.require_quantiles,
+                min_quantile_samples=obs.min_quantile_samples,
+                kernel_passed=obs.kernel_passed,
+                invariants_passed=obs.invariants_passed,
+                failed_invariants=list(obs.failed_invariants),
+            )
+            diag.append("THRESHOLDOUT_DP_RELEASE_APPLIED")
+
         alpha_k_peek = self.elond.peek_current_alpha(obs.vertical)
         adapted = CrossVerticalAdapterRegistry.evaluate_vertical(
-            obs=obs,
+            obs=eval_obs,
             rope_delta_min=effective_rope,
             alpha=min(0.05, max(1e-6, alpha_k_peek)),
             family_override=family_override,
         )
         res = adapted.primary_result
         diag.extend(adapted.diagnostic_notes)
+
+        if adapted.incomplete_endpoints:
+            return self._finalize_decision(
+                verdict_id, charter_id, contract_id, obs.vertical, "VERIFIER_SEALED",
+                verdict=EpistemicStatus.UNDERDETERMINED_STALLED.value,
+                log_e_pos=0.0, log_e_neg=0.0, e_val=1.0,
+                cs_lo=res.cs_lower, cs_hi=res.cs_upper, mean_d=res.mean_delta, reps=res.replicates,
+                diag=diag,
+                thresholdout_active=thresh_active,
+            )
 
         # Gate 4: Reproduction Divergence Audit
         divergence = abs(res.mean_delta - finisher_reported_mean)
@@ -604,10 +736,10 @@ class StatisticalGatingEngine:
             diag.append(f"REPRODUCTION_DIVERGENCE:{divergence:.4f}>{tolerance:.4f}")
             return self._finalize_decision(
                 verdict_id, charter_id, contract_id, obs.vertical, "VERIFIER_SEALED",
-                verdict=EpistemicStatus.FALSIFIED_PATH.value,
+                verdict=EpistemicStatus.OPERATIONAL_BLOCKED.value,
                 log_e_pos=adapted.combined_log_e, log_e_neg=res.log_e_futility, e_val=adapted.combined_e_value,
                 cs_lo=res.cs_lower, cs_hi=res.cs_upper, mean_d=res.mean_delta, reps=res.replicates,
-                repro_div=divergence, diag=diag,
+                repro_div=divergence, diag=diag, thresholdout_active=thresh_active,
             )
 
         # Gate 5: Pareto Dominance & Ablation Attribution Gate
@@ -628,21 +760,31 @@ class StatisticalGatingEngine:
                 verdict=EpistemicStatus.FALSIFIED_PATH.value,
                 log_e_pos=adapted.combined_log_e, log_e_neg=res.log_e_futility, e_val=adapted.combined_e_value,
                 cs_lo=res.cs_lower, cs_hi=res.cs_upper, mean_d=res.mean_delta, reps=res.replicates,
-                repro_div=divergence, diag=diag,
+                repro_div=divergence, diag=diag, thresholdout_active=thresh_active,
             )
 
         # Gate 6: Partitioned Online e-LOND Multiple-Testing Commit + ROPE
-        elond_res = self.elond.test_and_commit(obs.vertical, adapted.combined_e_value)
-        rope_ok = (res.cs_lower > rope_delta_min) or (obs.vertical == DomainVertical.FORMAL_MATH_PROOFS and math.isinf(res.e_efficacy)) or (
-            elond_res["passed_fdr"] and res.mean_delta > effective_rope
+        # Audit fix: verify ROPE conjunction BEFORE crediting discovery R_v!
+        rope_ok = (res.cs_lower > rope_delta_min) or (
+            obs.vertical == DomainVertical.FORMAL_MATH_PROOFS and math.isinf(res.e_efficacy)
+        ) or (res.mean_delta > effective_rope)
+        elond_res = self.elond.test_and_commit(
+            obs.vertical,
+            adapted.combined_e_value,
+            record_discovery_if_passed=rope_ok,
         )
         passed_all = bool(elond_res["passed_fdr"]) and rope_ok
 
-        verdict = EpistemicStatus.VERIFIED_CLAIM.value if passed_all else EpistemicStatus.FALSIFIED_PATH.value
+        # Audit fix: distinguish scientific futility (cs_upper < rope) from insufficient evidence (UNDERDETERMINED_STALLED)!
         if passed_all:
+            verdict = EpistemicStatus.VERIFIED_CLAIM.value
             diag.append("ALL_SIX_CONJUNCTIVE_GATES_PASSED")
+        elif res.cs_upper < rope_delta_min or res.e_futility >= (1.0 / self.alpha_futility):
+            verdict = EpistemicStatus.FALSIFIED_PATH.value
+            diag.append("SEALED_FUTILITY_PROVEN")
         else:
-            diag.append(f"ELOND_OR_ROPE_REJECTED:E={adapted.combined_e_value:.2f}<req={elond_res['required_e_value']:.2f}")
+            verdict = EpistemicStatus.UNDERDETERMINED_STALLED.value
+            diag.append(f"SEALED_INCONCLUSIVE:E={adapted.combined_e_value:.2f}<req={elond_res['required_e_value']:.2f}")
 
         return self._finalize_decision(
             verdict_id, charter_id, contract_id, obs.vertical, "VERIFIER_SEALED",
@@ -654,6 +796,7 @@ class StatisticalGatingEngine:
             pareto_supersedes=pareto.supersedes_baseline,
             repro_div=divergence,
             diag=diag,
+            thresholdout_active=thresh_active,
         )
 
     def _finalize_decision(
@@ -679,7 +822,9 @@ class StatisticalGatingEngine:
         pareto_supersedes: bool = False,
         repro_div: float = 0.0,
         diag: list[str] | None = None,
+        thresholdout_active: bool = False,
     ) -> GateDecision:
+        now = time.time()
         sign_obj = {
             "verdict_id": verdict_id,
             "charter_id": charter_id,
@@ -690,11 +835,23 @@ class StatisticalGatingEngine:
             "elond_k": elond_k,
             "elond_alpha": elond_alpha,
             "pareto_supersedes": pareto_supersedes,
-            "timestamp": int(time.time()),
+            "timestamp": int(now),
         }
         sig = self._sign_decision(sign_obj)
         with self._lock:
             self.audit_log.append({**sign_obj, "observed_e": e_val, "cs_lo": cs_lo, "cs_hi": cs_hi, "sig": sig})
+            if self.db_path is not None:
+                with self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO s3_gate_verdict_audit_log VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            verdict_id, charter_id, contract_id, vertical.value, stage, verdict,
+                            elond_k, elond_alpha, min(1e12, e_val) if math.isfinite(e_val) else 1e12,
+                            cs_lo, cs_hi, sig, now,
+                        ),
+                    )
+                    conn.execute("COMMIT")
         return GateDecision(
             verdict_id=verdict_id,
             verdict=verdict,
@@ -714,4 +871,5 @@ class StatisticalGatingEngine:
             pareto_supersedes_baseline=pareto_supersedes,
             reproduction_divergence=repro_div,
             s3_enclave_signature=sig,
+            thresholdout_active=thresholdout_active,
         )

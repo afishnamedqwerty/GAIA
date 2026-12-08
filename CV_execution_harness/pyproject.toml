@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gaia-execution-harness"
+version = "0.1.0"
+description = "Standalone Cross-Vertical Execution Harness & DSSE Cryptographic Attestation Plane (GAIA Subsystem 5)"
+requires-python = ">=3.10"
+dependencies = [
+    "aiohttp>=3.8",
+    "cryptography>=41.0",
+    "numpy>=1.24",
+]
+
+[project.scripts]
+gaia-harness = "CV_execution_harness.cli:main"
+
+[tool.setuptools]
+packages = ["CV_execution_harness"]
+
+[tool.setuptools.package-dir]
+CV_execution_harness = "."
+
+[tool.setuptools.package-data]
+CV_execution_harness = ["*.rego", "*.proto"]

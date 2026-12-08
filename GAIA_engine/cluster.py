@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from GAIA_engine.models import DomainVertical, Ed25519KeyPair, EpistemicStatus, TopicCluster
+from GAIA_engine.models import DomainVertical, Ed25519KeyPair, EpistemicStatus, EvidenceMode, TopicCluster
 from GAIA_engine.UIE.connectors import StorageBlobConnector
 from GAIA_engine.UIE.layer0_store import Layer0Lakehouse
 from GAIA_engine.UIE.materializer import LazyFrontierMaterializer
@@ -14,6 +14,7 @@ from GAIA_engine.world_DAG.epistemic_dag import EpistemicDAG
 from GAIA_engine.world_DAG.lease_manager import LeaseManager
 from control_plane.category_orchestrators.orchestrator import CategoryOrchestrator
 from control_plane.meta_controller.meta_controller import GlobalMetaController
+from CV_execution_harness.contracts import TrustTier
 from CV_execution_harness.gateway import (
     CrossVerticalExecutionHarness,
     RemoteExecutionHarnessClient,
@@ -31,42 +32,151 @@ from scientist_two.runtime import FinisherPodRuntime, ScoutPodRuntime, ZeroConte
 from scientist_two.types_and_guards import CharterPacket, EpistemicVerdict, FalsifiedPrior, LLMRouter
 
 
-class GAIASwarmCluster:
-    """Unified persistent cluster integrating all 5 GAIA subsystems.
+class FleetRoutingHarnessClient:
+    """Capability-indexed multi-machine harness router enforcing UNTRUSTED_WORKER vs SEALED_VERIFIER isolation.
 
-    - Subsystem 1: Universal Ingestion Engine (Layer 0) + Transactional Epistemic DAG (Layer 1) + LeaseManager
-    - Subsystem 2: Global Meta-Controller + Category Orchestrators + Elastic Scaling + 3-Tier SDS
-    - Subsystem 3: S3-SGHP Statistical Gating, Vertical-Partitioned e-LOND & Holdout Vault
-    - Subsystem 4: ScientistTwo Tier 4A Scout, Tier 4B Finisher & Tier 4C Zero-Context Verifier
-    - Subsystem 5: Cross-Vertical Execution Harness (embedded OR remote HTTP harness URL)
+    Replaces global single-primary overwrite with per-job (vertical, trust_tier) routing and
+    local Ed25519 signature verification pinned to each enrolled worker's public key.
     """
+
+    def __init__(
+        self,
+        gmc: GlobalMetaController,
+        fallback_worker: CrossVerticalExecutionHarness,
+        fallback_verifier: CrossVerticalExecutionHarness,
+        bearer_token: str = "",
+    ):
+        self.gmc = gmc
+        self.fallback_worker = fallback_worker
+        self.fallback_verifier = fallback_verifier
+        self.bearer_token = bearer_token
+        self._remote_clients: dict[str, RemoteExecutionHarnessClient] = {}
+        self._run_to_client: dict[str, Any] = {}
+
+    def _get_or_create_remote(self, node: dict[str, Any]) -> RemoteExecutionHarnessClient:
+        hid = node["harness_id"]
+        ep = node["endpoint_url"]
+        pub_hex = node.get("public_key_hex") or None
+        existing = self._remote_clients.get(hid)
+        if existing is None or existing.base_url != ep.rstrip("/"):
+            existing = RemoteExecutionHarnessClient(
+                base_url=ep,
+                trusted_public_key_hex=pub_hex,
+                bearer_token=self.bearer_token,
+            )
+            self._remote_clients[hid] = existing
+        elif pub_hex and existing.trusted_public_key_bytes is None:
+            existing.trusted_public_key_bytes = bytes.fromhex(pub_hex)
+        return existing
+
+    def _resolve_target(self, vertical: str, stage: str, caller_role: str) -> Any:
+        is_sealed = stage in ("VERIFIER_SEALED", "REBASE_HEAD_TO_HEAD") or caller_role == "verifier"
+        tier = TrustTier.SEALED_VERIFIER.value if is_sealed else TrustTier.UNTRUSTED_WORKER.value
+        node = self.gmc.select_harness_for_job(vertical=vertical, trust_tier=tier)
+        if node is not None and not str(node["endpoint_url"]).startswith("inproc://"):
+            return self._get_or_create_remote(node)
+        return self.fallback_verifier if is_sealed else self.fallback_worker
+
+    async def execute(
+        self,
+        charter_id: str,
+        contract_id: str,
+        stage: str,
+        baseline_hash: str,
+        intervention_patch: str,
+        replicates: int,
+        lease_id: str,
+        fencing_token: int,
+        vertical: str = "ML_AI_SYSTEMS",
+        caller_role: str = "scout",
+        candidate_artifact_hash: str | None = None,
+        experiment_salt: str = "",
+        replicate_start_idx: int = 0,
+    ) -> Any:
+        client = self._resolve_target(vertical, stage, caller_role)
+        run = await client.execute(
+            charter_id=charter_id,
+            contract_id=contract_id,
+            stage=stage,
+            baseline_hash=baseline_hash,
+            intervention_patch=intervention_patch,
+            replicates=replicates,
+            lease_id=lease_id,
+            fencing_token=fencing_token,
+            vertical=vertical,
+            caller_role=caller_role,
+            candidate_artifact_hash=candidate_artifact_hash,
+            experiment_salt=experiment_salt,
+            replicate_start_idx=replicate_start_idx,
+        )
+        self._run_to_client[run.run_id] = client
+        return run
+
+    async def append_replicates_async(
+        self,
+        parent_execution_id: str,
+        additional_replicates: int,
+        lease_id: str,
+        fencing_token: int,
+        caller_role: str = "finisher",
+    ) -> Any:
+        client = self._run_to_client.get(parent_execution_id, self.fallback_worker)
+        run = await client.append_replicates_async(
+            parent_execution_id=parent_execution_id,
+            additional_replicates=additional_replicates,
+            lease_id=lease_id,
+            fencing_token=fencing_token,
+            caller_role=caller_role,
+        )
+        self._run_to_client[run.run_id] = client
+        return run
+
+    def verify_signature(self, run_id: str, metric_key: str, value: str, sig: str) -> bool:
+        client = self._run_to_client.get(run_id)
+        if client is not None:
+            return bool(client.verify_signature(run_id, metric_key, value, sig))
+        if self.fallback_worker.verify_signature(run_id, metric_key, value, sig):
+            return True
+        return bool(self.fallback_verifier.verify_signature(run_id, metric_key, value, sig))
+
+
+class GAIASwarmCluster:
+    """Unified persistent cluster integrating all 5 GAIA subsystems with full audit hardening."""
 
     def __init__(
         self,
         state_dir: str | Path,
         global_epoch_budget_ncu: float = 1000.0,
         remote_harness_url: str | None = None,
+        remote_verifier_url: str | None = None,
         ingest_falsified: bool = True,
+        allow_fixture_promotion: bool = False,
+        enable_real_ml_executor: bool = False,
         llm_router: LLMRouter | None = None,
         seed: int = 2026,
+        auth_token: str = "",
     ):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.ingest_falsified = ingest_falsified
+        self.allow_fixture_promotion = allow_fixture_promotion
+        self.enable_real_ml_executor = enable_real_ml_executor
         self.remote_harness_url = remote_harness_url
+        self.remote_verifier_url = remote_verifier_url
+        self.auth_token = auth_token
 
-        # Subsystem 1
+        # Subsystem 1 (Durable SQLite Layer 0 + Layer 1 + Durable LeaseManager)
         self.layer0 = Layer0Lakehouse(self.state_dir / "layer0")
         self.dag = EpistemicDAG(self.state_dir / "layer1_epistemic_dag.sqlite")
         self.leases = LeaseManager(self.dag)
-        self.verifier_key = Ed25519KeyPair.from_seed("tier4c_verifier_hsm_v1", "gaia-tier4c-hsm-seed")
+        self.verifier_key = Ed25519KeyPair.from_seed("tier4c_verifier_hsm_v1", f"gaia-tier4c-{self.state_dir.name}")
         self.dag.register_verifier_public_key(self.verifier_key.key_id, self.verifier_key.public_bytes())
         self.materializer = LazyFrontierMaterializer(self.layer0, self.dag, verifier_key=self.verifier_key)
 
-        # Subsystem 3
+        # Subsystem 3 (Durable SQLite e-LOND + Reusable DP Holdout Vault + Audit Log)
         self.stat_gate = StatisticalGatingEngine(dag=self.dag)
 
-        # Subsystem 2
+        # Subsystem 2 (Durable Meta-Controller + Credit Ledger + Capability Fleet Registry)
         self.gmc = GlobalMetaController(
             dag=self.dag,
             layer0=self.layer0,
@@ -75,21 +185,88 @@ class GAIASwarmCluster:
             fdr_alpha_lookup=self.stat_gate.elond.peek_current_alpha,
             seed=seed,
         )
+        for co in self.gmc.orchestrators.values():
+            co.allow_fixture_baselines = allow_fixture_promotion
 
-        # Subsystem 5 (embedded or remote HTTP client)
-        self.embedded_harness = CrossVerticalExecutionHarness(dag=self.dag, leases=self.leases)
-        self.harness_client: Any = (
-            RemoteExecutionHarnessClient(remote_harness_url) if remote_harness_url else self.embedded_harness
+        # Subsystem 5: Separate embedded worker & embedded sealed-verifier pools (distinct keys & trust tiers!)
+        self.embedded_harness = CrossVerticalExecutionHarness(
+            dag=self.dag,
+            leases=self.leases,
+            executor_id="embedded_worker_01",
+            trust_tier=TrustTier.UNTRUSTED_WORKER,
+            enable_real_ml_executor=enable_real_ml_executor,
         )
+        self.embedded_verifier_harness = CrossVerticalExecutionHarness(
+            dag=self.dag,
+            leases=self.leases,
+            executor_id="embedded_sealed_verifier_01",
+            trust_tier=TrustTier.SEALED_VERIFIER,
+            enable_real_ml_executor=enable_real_ml_executor,
+        )
+
+        # Enroll remote endpoints (or local fallback pools) cleanly by trust tier
+        all_verts = [v.value for v in DomainVertical]
         if remote_harness_url:
-            self.gmc.register_harness_node("remote_primary", remote_harness_url, [v.value for v in DomainVertical])
+            self.gmc.register_harness_node(
+                "remote_worker_primary",
+                remote_harness_url,
+                all_verts,
+                trust_tier=TrustTier.UNTRUSTED_WORKER.value,
+                ttl_s=3600.0,
+            )
         else:
-            self.gmc.register_harness_node("embedded_local", "inproc://harness", [v.value for v in DomainVertical])
+            tel_w = self.embedded_harness.telemetry_summary()
+            self.gmc.register_harness_node(
+                "embedded_worker_01",
+                "inproc://worker",
+                all_verts,
+                trust_tier=TrustTier.UNTRUSTED_WORKER.value,
+                public_key_hex=tel_w["signer_public_key_hex"],
+                signer_key_id=tel_w["signer_key_id"],
+                evidence_modes=tel_w["adapters"],
+                ttl_s=3600.0,
+            )
+
+        if remote_verifier_url:
+            self.gmc.register_harness_node(
+                "remote_verifier_primary",
+                remote_verifier_url,
+                all_verts,
+                trust_tier=TrustTier.SEALED_VERIFIER.value,
+                ttl_s=3600.0,
+            )
+        else:
+            tel_v = self.embedded_verifier_harness.telemetry_summary()
+            self.gmc.register_harness_node(
+                "embedded_sealed_verifier_01",
+                "inproc://verifier",
+                all_verts,
+                trust_tier=TrustTier.SEALED_VERIFIER.value,
+                public_key_hex=tel_v["signer_public_key_hex"],
+                signer_key_id=tel_v["signer_key_id"],
+                evidence_modes=tel_v["adapters"],
+                ttl_s=3600.0,
+            )
+
+        self.harness_client = FleetRoutingHarnessClient(
+            gmc=self.gmc,
+            fallback_worker=self.embedded_harness,
+            fallback_verifier=self.embedded_verifier_harness,
+            bearer_token=auth_token,
+        )
 
         # Subsystem 4
-        self.llm: LLMRouter = llm_router or OpenAICompatibleLLMRouter(fallback=AutonomousResearchLLMRouter(seed=seed))
-        self.event_bus = InMemorySwarmEventBus(gmc=self.gmc)
-        self.dag_adapter = Subsys1DAGCommitAdapter(self.dag, self.layer0, ingest_falsified=ingest_falsified)
+        self.llm: LLMRouter = llm_router or OpenAICompatibleLLMRouter(
+            fallback=AutonomousResearchLLMRouter(seed=seed),
+            allow_fixture_fallback=allow_fixture_promotion,
+        )
+        self.event_bus = InMemorySwarmEventBus(gmc=self.gmc, dag=self.dag)
+        self.dag_adapter = Subsys1DAGCommitAdapter(
+            self.dag,
+            self.layer0,
+            ingest_falsified=ingest_falsified,
+            allow_fixture_promotion=allow_fixture_promotion,
+        )
         self.lease_adapter = Subsys1LeaseAdapter(self.leases)
         self.stat_adapter = Subsys3StatGateAdapter(self.stat_gate)
         self.verifier = ZeroContextVerifierService(
@@ -98,23 +275,75 @@ class GAIASwarmCluster:
             dag=self.dag_adapter,
             hsm_sign_fn=self.verifier_key.sign_hex,
             verifier_key_id=self.verifier_key.key_id,
+            leases=self.lease_adapter,
         )
         self.cycle_history: list[dict[str, Any]] = []
 
-    def ingest_from_blob(self, blob_path: str | Path, materialize_top_n: int = 2) -> dict[str, Any]:
-        """Ingest external corpus records from storage blob into Layer 0 and materialize frontier topics."""
-        connector = StorageBlobConnector(blob_path)
-        works = list(connector.iter_work_records())
-        batch_stats = self.layer0.ingest_batch(works)
+    def _measured_baseline_reproduce(self, claim: Any, contract: Any) -> tuple[bool, dict[str, Any]]:
+        """Execute a real measured baseline reproduction job through the embedded real executor."""
+        adapter = self.embedded_harness.adapters.get(claim.vertical)
+        if adapter is None or adapter.evidence_mode != EvidenceMode.MEASURED_REAL:
+            return False, {"reproduced": False, "reason": "NO_MEASURED_EXECUTOR_FOR_VERTICAL"}
+        # Run 3 deterministic baseline replicates via SeedKDF
+        vals: list[float] = []
+        for idx in range(3):
+            seed = self.embedded_harness.seed_kdf.derive_seed(contract.contract_id, "BASELINE_REPRO", idx)
+            obs = adapter.execute_replicate(idx, seed, "SUBSET", "BASELINE_REPRO", 0.70)
+            vals.append(obs.baseline_metric)
+        mean_base = sum(vals) / len(vals)
+        return True, {
+            "baseline_mean": round(mean_base, 6),
+            "repro_stage": "BASELINE_REPRO",
+            "replicates": len(vals),
+            "reproduced": True,
+            "evidence_mode": EvidenceMode.MEASURED_REAL.value,
+        }
 
-        topics = sorted({w.openalex_topic_id for w in works})
+    def ingest_from_blob(
+        self,
+        blob_path: str | Path,
+        materialize_top_n: int = 2,
+        auto_reproduce: bool = False,
+        allow_fixture_baseline: bool | None = None,
+    ) -> dict[str, Any]:
+        """Stream external corpus records into Layer 0 and materialize frontier baselines cleanly."""
+        connector = StorageBlobConnector(blob_path)
+        topics_seen: set[str] = set()
+
+        def _tracked_stream():
+            for w in connector.iter_work_records():
+                topics_seen.add(w.openalex_topic_id)
+                yield w
+
+        batch_stats = self.layer0.ingest_stream(_tracked_stream(), batch_size=250)
+        topics = sorted(topics_seen)
+
+        use_fixture_base = self.allow_fixture_promotion if allow_fixture_baseline is None else allow_fixture_baseline
         mat_claims: list[str] = []
         if materialize_top_n > 0:
             for tid in topics:
-                lifted = self.materializer.materialize_frontier(tid, top_n=materialize_top_n, auto_reproduce=True)
+                repro_fn = None
+                do_repro = auto_reproduce
+                if self.enable_real_ml_executor:
+                    # Check if topic is ML_AI_SYSTEMS to run real measured baseline reproduction
+                    works_t = self.layer0.list_works(topic_id=tid)
+                    if works_t and works_t[0].vertical == DomainVertical.ML_AI_SYSTEMS:
+                        repro_fn = self._measured_baseline_reproduce
+                        do_repro = True
+                if use_fixture_base and repro_fn is None:
+                    do_repro = True
+                lifted = self.materializer.materialize_frontier(
+                    tid,
+                    top_n=materialize_top_n,
+                    reproduce_fn=repro_fn,
+                    auto_reproduce=do_repro,
+                    allow_fixture_baseline=use_fixture_base,
+                )
                 mat_claims.extend(c.claim_id for c in lifted)
 
         assigned = self.gmc.assign_unowned_topics()
+        for co in self.gmc.orchestrators.values():
+            co.allow_fixture_baselines = self.allow_fixture_promotion
         return {
             **batch_stats,
             "topics_discovered": topics,
@@ -162,8 +391,11 @@ class GAIASwarmCluster:
         co: CategoryOrchestrator,
         custom_direction: str = "",
         topic_override: str | None = None,
+        scout_sem: asyncio.Semaphore | None = None,
+        finisher_sem: asyncio.Semaphore | None = None,
     ) -> dict[str, Any]:
-        """Run one complete autonomous ScientistTwo branch: Tier 4A Scout -> Tier 4B Finisher -> Tier 4C Verifier."""
+        """Run one complete autonomous ScientistTwo branch with separate Scout/Finisher concurrency enforcement."""
+        co.allow_fixture_baselines = self.allow_fixture_promotion
         raw_charter = co.synthesize_scout_charter(
             control_epoch=self.gmc.control_epoch,
             budget_credits=min(35.0, max(10.0, self.gmc.ledger.balance(co.orchestrator_id) * 0.25)),
@@ -185,7 +417,11 @@ class GAIASwarmCluster:
             dag=self.dag_adapter,
             bus=self.event_bus,
         )
-        scout_verdict, scout_info = await scout.run(charter)
+        if scout_sem is not None:
+            async with scout_sem:
+                scout_verdict, scout_info = await scout.run(charter)
+        else:
+            scout_verdict, scout_info = await scout.run(charter)
         total_cost = float(scout_info.get("cost_credits", 0.0))
 
         if scout_verdict != EpistemicVerdict.PROMOTE:
@@ -207,7 +443,7 @@ class GAIASwarmCluster:
                 "cost_ncu": round(total_cost, 4),
             }
 
-        # Tier 4B Finisher
+        # Tier 4B Finisher under dedicated Finisher concurrency semaphore
         checkpoint = scout_info["checkpoint"]
         fin_lease = scout_info["finisher_lease_id"]
         fin_key = scout_info["finisher_lease_key"]
@@ -221,7 +457,11 @@ class GAIASwarmCluster:
             dag=self.dag_adapter,
             bus=self.event_bus,
         )
-        fin_verdict, fin_info = await finisher.run(charter, checkpoint, fin_lease, fin_key, fin_token)
+        if finisher_sem is not None:
+            async with finisher_sem:
+                fin_verdict, fin_info = await finisher.run(charter, checkpoint, fin_lease, fin_key, fin_token)
+        else:
+            fin_verdict, fin_info = await finisher.run(charter, checkpoint, fin_lease, fin_key, fin_token)
         total_cost += float(fin_info.get("cost_credits", 0.0))
 
         if fin_verdict != EpistemicVerdict.PASS_LOCAL:
@@ -243,7 +483,7 @@ class GAIASwarmCluster:
                 "cost_ncu": round(total_cost, 4),
             }
 
-        # Tier 4C Zero-Context Independent Verifier
+        # Tier 4C Zero-Context Independent Verifier (using atomically transferred VERIFIER_AUDIT lease!)
         bundle = fin_info["bundle"]
         attestation = await self.verifier.audit_and_commit(
             bundle=bundle,
@@ -261,48 +501,101 @@ class GAIASwarmCluster:
             topic_phi=co.topic_phi_map.get(charter.topic_id, 0.5),
         )
 
-        return {
+        # Zero-Feedback Confinement: omit raw sealed effect_mean/e_value when Thresholdout DP is active
+        out: dict[str, Any] = {
             "orchestrator_id": co.orchestrator_id,
             "charter_id": charter.charter_id,
             "topic_id": charter.topic_id,
             "vertical": charter.vertical,
             "stage_ended": "VERIFIER_4C",
             "verdict": attestation.verdict.value,
+            "evidence_mode": bundle.evidence_mode,
             "committed_claim_id": attestation.committed_claim_id,
             "committed_dag_epoch": attestation.committed_dag_epoch,
-            "effect_mean": round(attestation.sealed_savi.effect_mean, 5),
-            "e_value": attestation.sealed_savi.e_value if attestation.sealed_savi.e_value < 1e12 else "inf",
             "manuscript_pdf_hash": bundle.manuscript_pdf_hash,
             "final_artifact_hash": bundle.final_artifact_hash,
             "forked_siblings": fin_info.get("forked_siblings", 0),
             "cost_ncu": round(total_cost, 4),
         }
+        if not attestation.sealed_savi.thresholdout_active:
+            out["effect_mean"] = round(attestation.sealed_savi.effect_mean, 5)
+            out["e_value"] = attestation.sealed_savi.e_value if attestation.sealed_savi.e_value < 1e12 else "inf"
+        return out
+
+    async def _drain_durable_branch_jobs(self, max_jobs: int = 2) -> list[dict[str, Any]]:
+        """Consume pending durable SIBLING_PROPOSAL / MAJOR_PIVOT jobs so branch trees genuinely execute."""
+        results: list[dict[str, Any]] = []
+        for job_type in ("SIBLING_PROPOSAL", "MAJOR_PIVOT"):
+            for _ in range(max_jobs):
+                job = self.dag.claim_next_job(job_type, worker_id="cluster_branch_scheduler")
+                if job is None:
+                    break
+                owner = self.gmc.topic_ownership.get(job["topic_id"])
+                co = self.gmc.orchestrators.get(owner[0]) if owner else None
+                if co is None:
+                    self.dag.complete_job(job["job_id"], status="SKIPPED", error_message="NO_OWNING_ORCHESTRATOR")
+                    continue
+                direction = str(job["payload"].get("causal_hypothesis") or job["payload"].get("critique") or "")
+                try:
+                    res = await self.run_single_agent_pipeline(
+                        co, custom_direction=f"BRANCH_JOB({job_type}): {direction}", topic_override=job["topic_id"]
+                    )
+                    res["parent_job_id"] = job["parent_job_id"]
+                    res["durable_job_id"] = job["job_id"]
+                    self.dag.complete_job(job["job_id"], status="COMPLETED")
+                    results.append(res)
+                except Exception as exc:
+                    self.dag.complete_job(job["job_id"], status="FAILED", error_message=str(exc))
+        return results
 
     async def run_swarm_cycle(
         self,
         custom_direction: str = "",
         max_parallel_per_orchestrator: int | None = None,
+        drain_branch_jobs: bool = False,
     ) -> dict[str, Any]:
-        """Run one full Meta-Controller epoch + parallel ScientistTwo branches across all Category Orchestrators."""
+        """Run one Meta-Controller epoch + isolated concurrent Scout/Finisher/Verifier pipelines."""
         epoch_report = self.gmc.run_control_epoch()
         tasks: list[Any] = []
         for co in list(self.gmc.orchestrators.values()):
-            scout_slots, _ = co.target_agent_slots(self.gmc.control_epoch)
+            scout_slots, finisher_slots = co.target_agent_slots(self.gmc.control_epoch)
+            if scout_slots <= 0:
+                continue
             n_agents = scout_slots if max_parallel_per_orchestrator is None else min(scout_slots, max_parallel_per_orchestrator)
+            s_sem = asyncio.Semaphore(max(1, scout_slots))
+            f_sem = asyncio.Semaphore(max(1, finisher_slots))
             for _ in range(max(1, n_agents)):
-                tasks.append(self.run_single_agent_pipeline(co, custom_direction=custom_direction))
+                tasks.append(
+                    self.run_single_agent_pipeline(
+                        co, custom_direction=custom_direction, scout_sem=s_sem, finisher_sem=f_sem
+                    )
+                )
 
-        outcomes = await asyncio.gather(*tasks) if tasks else []
+        raw_outcomes = await asyncio.gather(*tasks, return_exceptions=True) if tasks else []
+        outcomes: list[dict[str, Any]] = []
+        for item in raw_outcomes:
+            if isinstance(item, Exception):
+                outcomes.append({"status": "BRANCH_ERROR", "verdict": EpistemicVerdict.OPERATIONAL_BLOCKED.value, "error": str(item)})
+            else:
+                outcomes.append(item)
+
+        branch_outcomes = await self._drain_durable_branch_jobs(max_jobs=2) if drain_branch_jobs else []
+        all_outcomes = outcomes + branch_outcomes
+
+        verified_statuses = {EpistemicVerdict.VERIFIED_CLAIM.value, EpistemicVerdict.FIXTURE_VERIFIED.value}
         cycle_summary = {
             "control_epoch": epoch_report["control_epoch"],
             "timestamp": time.time(),
             "allocations": epoch_report["allocations"],
             "splits": epoch_report["splits"],
-            "branches_executed": len(outcomes),
-            "verified_claims": sum(1 for o in outcomes if o.get("verdict") == EpistemicVerdict.VERIFIED_CLAIM.value),
-            "falsified_paths": sum(1 for o in outcomes if o.get("verdict") == EpistemicVerdict.FALSIFIED_PATH.value),
-            "stalled": sum(1 for o in outcomes if o.get("verdict") == EpistemicVerdict.UNDERDETERMINED_STALLED.value),
-            "outcomes": outcomes,
+            "branches_executed": len(all_outcomes),
+            "canonical_verified_claims": sum(1 for o in all_outcomes if o.get("verdict") == EpistemicVerdict.VERIFIED_CLAIM.value),
+            "fixture_verified_claims": sum(1 for o in all_outcomes if o.get("verdict") == EpistemicVerdict.FIXTURE_VERIFIED.value),
+            "verified_claims": sum(1 for o in all_outcomes if o.get("verdict") in verified_statuses),
+            "falsified_paths": sum(1 for o in all_outcomes if o.get("verdict") == EpistemicVerdict.FALSIFIED_PATH.value),
+            "stalled": sum(1 for o in all_outcomes if o.get("verdict") == EpistemicVerdict.UNDERDETERMINED_STALLED.value),
+            "operational_blocked": sum(1 for o in all_outcomes if o.get("verdict") == EpistemicVerdict.OPERATIONAL_BLOCKED.value),
+            "outcomes": all_outcomes,
             "dag_summary": self.dag.summary_stats(),
             "elond_state": self.stat_gate.elond.snapshot(),
         }
@@ -311,14 +604,20 @@ class GAIASwarmCluster:
 
 
 class MetaControllerHTTPServer:
-    """Live HTTP Control API allowing users and external CV Execution Harnesses to steer & connect to the swarm."""
+    """Live HTTP Control API with strict fail-closed Pre-Flight Gate & capability-indexed worker enrollment."""
 
-    def __init__(self, cluster: GAIASwarmCluster, host: str = "127.0.0.1", port: int = 8770):
+    def __init__(self, cluster: GAIASwarmCluster, host: str = "127.0.0.1", port: int = 8770, auth_token: str = ""):
         self.cluster = cluster
         self.host = host
         self.port = port
+        self.auth_token = auth_token
         self._runner: Any = None
         self._site: Any = None
+
+    def _check_auth(self, req: Any) -> bool:
+        if not self.auth_token:
+            return True
+        return req.headers.get("Authorization", "") == f"Bearer {self.auth_token}"
 
     def build_app(self) -> Any:
         from aiohttp import web
@@ -335,6 +634,8 @@ class MetaControllerHTTPServer:
             )
 
         async def handle_directive(req: Any) -> Any:
+            if not self._check_auth(req):
+                return web.json_response({"error": "UNAUTHORIZED"}, status=401)
             body = await req.json()
             res = self.cluster.gmc.upsert_human_directive(
                 target_node_id=body["target_node_id"],
@@ -347,6 +648,8 @@ class MetaControllerHTTPServer:
             return web.json_response(res)
 
         async def handle_spawn_orchestrator(req: Any) -> Any:
+            if not self._check_auth(req):
+                return web.json_response({"error": "UNAUTHORIZED"}, status=401)
             body = await req.json()
             co = self.cluster.gmc.spawn_orchestrator(
                 vertical=DomainVertical(body["vertical"]),
@@ -356,20 +659,74 @@ class MetaControllerHTTPServer:
                 fixed_agent_count=int(body.get("fixed_agent_count", 2)),
                 max_agents=int(body.get("max_agents", 8)),
                 initial_ncu_grant=float(body.get("initial_ncu_grant", 150.0)),
+                transfer_ownership=bool(body.get("transfer_ownership", False)),
             )
             return web.json_response({"orchestrator_id": co.orchestrator_id, "owned_topics": sorted(co.owned_topics)})
 
         async def handle_register_harness(req: Any) -> Any:
+            if not self._check_auth(req):
+                return web.json_response({"error": "UNAUTHORIZED"}, status=401)
             body = await req.json()
+            ep = str(body.get("endpoint_url", ""))
+            if "0.0.0.0" in ep:
+                return web.json_response({"error": "UNROUTABLE_ADVERTISE_URL_0_0_0_0"}, status=400)
             info = self.cluster.gmc.register_harness_node(
                 harness_id=body["harness_id"],
-                endpoint_url=body["endpoint_url"],
+                endpoint_url=ep,
                 verticals=body.get("verticals", [v.value for v in DomainVertical]),
+                trust_tier=body.get("trust_tier", TrustTier.UNTRUSTED_WORKER.value),
+                public_key_hex=str(body.get("public_key_hex", "")),
+                signer_key_id=str(body.get("signer_key_id", "")),
+                evidence_modes=body.get("evidence_modes", {}),
             )
-            if body.get("set_as_primary", True):
-                self.cluster.harness_client = RemoteExecutionHarnessClient(body["endpoint_url"])
-                self.cluster.verifier.harness = self.cluster.harness_client
             return web.json_response({"registered": True, "harness": info})
+
+        async def handle_preflight_check(req: Any) -> Any:
+            """Strict fail-closed Pre-Flight Gate for ALL roles (zero verifier exemption!)."""
+            if not self._check_auth(req):
+                return web.json_response({"error": "UNAUTHORIZED"}, status=401)
+            body = await req.json()
+            lease_id = str(body.get("lease_id", ""))
+            fencing_token = int(body.get("fencing_token", 0))
+            baseline_hash = str(body.get("baseline_artifact_hash", ""))
+            candidate_hash = str(body.get("candidate_artifact_hash", ""))
+            contract_id = str(body.get("contract_id", ""))
+            caller_role = str(body.get("caller_role", "scout"))
+            stage = str(body.get("stage", "SUBSET"))
+
+            # Strict authoritative lease check for EVERY role including verifier!
+            lease_valid = self.cluster.leases.validate(
+                lease_id=lease_id,
+                fencing_token=fencing_token,
+                expected_role=caller_role,
+                expected_stage=stage,
+                expected_contract_id=contract_id,
+                expected_candidate_hash=candidate_hash if caller_role == "verifier" else None,
+            )
+
+            # Fail-closed Oracle Independence on baseline AND registered candidate artifact
+            oracle_independent = self.cluster.dag.assert_oracle_independence(baseline_hash, contract_id)
+            if oracle_independent and candidate_hash and self.cluster.dag.get_transitive_artifact_lineage(candidate_hash):
+                oracle_independent = self.cluster.dag.assert_oracle_independence(candidate_hash, contract_id)
+
+            ctr = self.cluster.dag.get_contract(contract_id)
+            if ctr is not None:
+                holdout_ok = ctr.contract_status == "ACTIVE" and ctr.holdout_queries_used < ctr.holdout_query_budget
+                baseline_ref = float(ctr.primary_metric_spec.get("baseline_reference", 0.70))
+            else:
+                # Fail-closed on unknown contract!
+                holdout_ok = False
+                oracle_independent = False
+                baseline_ref = 0.70
+
+            return web.json_response(
+                {
+                    "lease_valid": lease_valid,
+                    "oracle_independent": oracle_independent,
+                    "holdout_budget_ok": holdout_ok,
+                    "baseline_reference": baseline_ref,
+                }
+            )
 
         async def handle_claims(req: Any) -> Any:
             status_q = req.query.get("status")
@@ -382,6 +739,7 @@ class MetaControllerHTTPServer:
                         "topic_id": c.topic_id,
                         "vertical": c.vertical.value,
                         "status": c.status.value,
+                        "evidence_mode": c.evidence_mode.value,
                         "dag_epoch_commit": c.dag_epoch_commit,
                         "manuscript_pdf_hash": c.manuscript_pdf_hash,
                         "artifact_hash": c.artifact_hash,
@@ -395,6 +753,7 @@ class MetaControllerHTTPServer:
         app.router.add_post("/v1/directives", handle_directive)
         app.router.add_post("/v1/orchestrators", handle_spawn_orchestrator)
         app.router.add_post("/v1/harnesses/register", handle_register_harness)
+        app.router.add_post("/v1/preflight/check", handle_preflight_check)
         app.router.add_get("/v1/dag/claims", handle_claims)
         return app
 

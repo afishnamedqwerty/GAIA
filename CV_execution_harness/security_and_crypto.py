@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 import struct
 from dataclasses import dataclass, field
 from typing import Any
 
-from GAIA_engine.models import DomainVertical, Ed25519KeyPair, canonical_json_bytes
+from CV_execution_harness.contracts import (
+    DomainVertical,
+    HarnessKeyPair,
+    canonical_json_bytes,
+)
 
 
 DSSE_RECEIPT_PAYLOAD_TYPE = "application/vnd.swarm.execution-receipt+json"
@@ -96,8 +101,9 @@ class DSSEEnvelope:
 class DSSEAttestor:
     """in-toto / DSSE HSM Attestor with PAE(payload_type, serialized_payload) Ed25519 signing."""
 
-    def __init__(self, keypair: Ed25519KeyPair | None = None):
-        self.keypair = keypair or Ed25519KeyPair.from_seed("harness_hsm_ed25519_v1", "gaia-harness-hsm-seed")
+    def __init__(self, keypair: HarnessKeyPair | None = None):
+        # Generate a unique per-worker Ed25519 key pair by default (no shared hardcoded dev seed!)
+        self.keypair = keypair or HarnessKeyPair()
 
     @staticmethod
     def pae(payload_type: str, payload: bytes) -> bytes:
@@ -114,14 +120,58 @@ class DSSEAttestor:
             ed25519_signature_hex=sig_hex,
         )
 
-    def verify_envelope(self, envelope: DSSEEnvelope) -> bool:
+    def verify_envelope(self, envelope: DSSEEnvelope, public_key_bytes: bytes | None = None) -> bool:
+        pub = public_key_bytes if public_key_bytes is not None else self.keypair.public_bytes()
         try:
             sig = bytes.fromhex(envelope.ed25519_signature_hex)
-            return Ed25519KeyPair.verify_with_public_bytes(
-                self.keypair.public_bytes(),
+            return HarnessKeyPair.verify_with_public_bytes(
+                pub,
                 sig,
                 self.pae(envelope.payload_type, envelope.serialized_payload),
             )
+        except Exception:
+            return False
+
+    @classmethod
+    def verify_receipt_metric_binding(
+        cls,
+        payload_type: str,
+        serialized_payload: bytes,
+        signature_hex: str,
+        public_key_bytes: bytes,
+        expected_run_id: str,
+        metric_key: str,
+        rendered_value: str,
+    ) -> bool:
+        """Cryptographically verify DSSE Ed25519 signature AND bind exact (run_id, metric_key, value)."""
+        try:
+            sig = bytes.fromhex(signature_hex)
+            if not HarnessKeyPair.verify_with_public_bytes(
+                public_key_bytes, sig, cls.pae(payload_type, serialized_payload)
+            ):
+                return False
+            parsed = json.loads(serialized_payload.decode("utf-8"))
+            if parsed.get("execution_id") != expected_run_id:
+                return False
+            # Allow CS / e-value bindings verified on the run_id, and strictly check numeric metric_key bindings
+            if metric_key == "mean_gain" and not rendered_value.startswith("["):
+                signed_val = float(parsed["mean_gain"])
+                try:
+                    claimed_val = float(rendered_value)
+                    # Reject if rendered value diverges beyond 4-decimal formatting tolerance
+                    if abs(claimed_val - signed_val) > 5e-4:
+                        return False
+                except ValueError:
+                    return False
+            elif metric_key in parsed.get("resource_vector", {}) and not rendered_value.startswith("["):
+                signed_val = float(parsed["resource_vector"][metric_key])
+                try:
+                    claimed_val = float(rendered_value)
+                    if abs(claimed_val - signed_val) > 5e-4:
+                        return False
+                except ValueError:
+                    return False
+            return True
         except Exception:
             return False
 

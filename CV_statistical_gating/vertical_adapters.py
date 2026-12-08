@@ -19,10 +19,16 @@ class VerticalObservationBundle:
     # Physics multi-fidelity control variate fields
     surrogate_deltas: list[float] = field(default_factory=list)
     surrogate_indep_mean: float | None = None
+    surrogate_indep_n: int = 200
+    surrogate_indep_var: float = 0.0
     # Comp-Bio wet-lab plate Z'-factor fields
     plate_controls: list[dict[str, float]] = field(default_factory=list)  # [{mu_pos, sd_pos, mu_neg, sd_neg}]
     # Systems multi-quantile fields
-    quantile_indicators: dict[str, list[float]] = field(default_factory=dict)  # {"p50": [...], "p95": [...], "p99": [...]}
+    quantile_indicators: dict[str, list[float]] = field(default_factory=dict)
+    # Mandatory endpoint contracts (fail incomplete rather than silently dropping)
+    require_ood: bool = False
+    require_quantiles: tuple[str, ...] = ()
+    min_quantile_samples: int = 50
     # Formal math proof kernel fields
     kernel_passed: bool | None = None
     invariants_passed: bool = True
@@ -39,6 +45,7 @@ class AdaptedStatOutcome:
     consumes_fdr_budget: bool = True
     rejected_plates: int = 0
     control_variate_beta_last: float | None = None
+    incomplete_endpoints: bool = False
     diagnostic_notes: list[str] = field(default_factory=list)
 
 
@@ -132,17 +139,23 @@ class CrossVerticalAdapterRegistry:
                     deltas = [float(np.mean(vals)) for _, vals in sorted(by_cluster.items())]
                     notes.append(f"CLUSTER_AGGREGATED:{len(deltas)}")
 
-            fam = family_override or EProcessFamily.BETTING_ONS
+            # Variance-adaptive anytime-valid e-process for paired ML deltas (retains BETTING_ONS via family_override)
+            fam = family_override or EProcessFamily.SELF_NORMALIZED_SYMMETRIC
             ep_id = RunningEProcess(fam, rope_delta_min=rope_delta_min, bounds=bounds)
             res_id = ep_id.update(deltas, alpha=alpha)
 
             res_ood: EProcessResult | None = None
             comb_log_e = res_id.log_e_efficacy
             comb_e = res_id.e_efficacy
-            if obs.ood_deltas:
+            incomplete = False
+            if obs.require_ood and not obs.ood_deltas:
+                incomplete = True
+                notes.append("INCOMPLETE_ENDPOINT:MISSING_MANDATORY_OOD")
+                comb_log_e = 0.0
+                comb_e = 1.0
+            elif obs.ood_deltas:
                 ep_ood = RunningEProcess(fam, rope_delta_min=rope_delta_min, bounds=bounds)
                 res_ood = ep_ood.update(obs.ood_deltas, alpha=alpha)
-                # Conjunction intersection-union test: min(E_ID, E_OOD)
                 comb_log_e = min(res_id.log_e_efficacy, res_ood.log_e_efficacy)
                 comb_e = min(res_id.e_efficacy, res_ood.e_efficacy)
                 notes.append("ML_ID_OOD_CONJUNCTION_APPLIED")
@@ -154,10 +167,11 @@ class CrossVerticalAdapterRegistry:
                 combined_log_e=comb_log_e,
                 combined_e_value=comb_e,
                 consumes_fdr_budget=True,
+                incomplete_endpoints=incomplete,
                 diagnostic_notes=notes,
             )
 
-        # 3. PHYSICS_MATERIALS_CHEM: Sequential Multi-Fidelity Control Variates
+        # 3. PHYSICS_MATERIALS_CHEM: Sequential Multi-Fidelity Control Variates + Surrogate Mean Variance Propagation
         if obs.vertical == DomainVertical.PHYSICS_MATERIALS_CHEM:
             beta_last: float | None = None
             if obs.surrogate_deltas and obs.surrogate_indep_mean is not None:
@@ -170,6 +184,10 @@ class CrossVerticalAdapterRegistry:
             fam = family_override or EProcessFamily.SELF_NORMALIZED_SYMMETRIC
             ep = RunningEProcess(fam, rope_delta_min=rope_delta_min, bounds=bounds)
             res = ep.update(eff_deltas, alpha=alpha)
+            if beta_last is not None and obs.surrogate_indep_n > 0 and obs.surrogate_indep_var > 0.0:
+                extra_var = (beta_last ** 2) * (obs.surrogate_indep_var / obs.surrogate_indep_n)
+                res.se_delta = math.sqrt(res.se_delta ** 2 + extra_var)
+                notes.append(f"CV_INDEP_SE_PROPAGATED:{math.sqrt(extra_var):.5f}")
             return AdaptedStatOutcome(
                 effective_deltas=eff_deltas,
                 primary_result=res,
@@ -214,20 +232,30 @@ class CrossVerticalAdapterRegistry:
                 diagnostic_notes=notes,
             )
 
-        # 5. ALGORITHMS_DISTRIBUTED_SYS: Multi-Quantile Conjunction Gate
+        # 5. ALGORITHMS_DISTRIBUTED_SYS: Multi-Quantile Conjunction Gate with Mandatory Endpoint Enforcement
         if obs.vertical == DomainVertical.ALGORITHMS_DISTRIBUTED_SYS:
             fam = family_override or EProcessFamily.SELF_NORMALIZED_SYMMETRIC
             ep_main = RunningEProcess(fam, rope_delta_min=rope_delta_min, bounds=bounds)
             res_main = ep_main.update(obs.paired_deltas, alpha=alpha)
             comb_log_e = res_main.log_e_efficacy
             comb_e = res_main.e_efficacy
+            incomplete = False
 
-            if obs.quantile_indicators:
+            for req_q in obs.require_quantiles:
+                z_list = obs.quantile_indicators.get(req_q, [])
+                if len(z_list) < obs.min_quantile_samples:
+                    incomplete = True
+                    notes.append(f"INCOMPLETE_ENDPOINT:QUANTILE_{req_q}_SAMPLES={len(z_list)}<{obs.min_quantile_samples}")
+
+            if incomplete:
+                comb_log_e = 0.0
+                comb_e = 1.0
+            elif obs.quantile_indicators:
                 q_log_es: list[float] = []
                 q_es: list[float] = []
                 tau_map = {"p50": 0.50, "p90": 0.90, "p95": 0.95, "p99": 0.99}
                 for q_name, z_list in obs.quantile_indicators.items():
-                    if len(z_list) < 50:
+                    if len(z_list) < obs.min_quantile_samples:
                         continue
                     tau = tau_map.get(q_name.lower(), 0.95)
                     q_ep = RunningEProcess(EProcessFamily.QUANTILE_BETTING, rope_delta_min=tau, quantile_tau=tau)
@@ -245,6 +273,7 @@ class CrossVerticalAdapterRegistry:
                 combined_log_e=comb_log_e,
                 combined_e_value=comb_e,
                 consumes_fdr_budget=True,
+                incomplete_endpoints=incomplete,
                 diagnostic_notes=notes,
             )
 

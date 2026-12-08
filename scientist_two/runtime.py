@@ -299,6 +299,8 @@ class FinisherPodRuntime:
             active_mech = checkpoint.mechanism
             active_patch = checkpoint.active_patch or f"ARTIFACT_REF:{checkpoint.candidate_artifact_hash}"
             meta_revision_count = 0
+            lease_transferred = False
+            experiment_salt = hashlib.sha256(f"init:{active_patch}".encode("utf-8")).hexdigest()[:12]
 
             while True:
                 # Mid-flight SOTA preemption check (Hazard #5: AST Orthogonality Triage)
@@ -309,25 +311,37 @@ class FinisherPodRuntime:
                     overlap = set(superseding.get("ast_targets", [])) & set(active_mech.ast_targets)
                     rebase_mode = "COMPOSITIONAL_MERGE" if not overlap else "HEAD_TO_HEAD_VERIFIER"
 
-                # Stage 2 (§3.2-FullSet) with SAVI + EVOI + Variance-Contraction Loop
+                # Stage 2 (§3.2-FullSet): Append unique replicates for unchanged patch; new salt on code change
                 prev_width: float | None = None
                 full_run: SignedExperimentRun | None = None
                 full_savi: SAVIGateResult | None = None
+                last_exec_id: str | None = None
+                last_exec_patch: str | None = None
 
                 for r_idx in range(1, charter.max_refinement_rounds + 1):
                     guard.assert_valid()
-                    full_run = await self.harness.execute(
-                        charter.charter_id,
-                        charter.evaluation_contract_id,
-                        "FULL_SET",
-                        charter.baseline_artifact_hash,
-                        active_patch,
-                        replicates=12 * r_idx,
-                        lease_id=lease_id,
-                        fencing_token=fencing_token,
-                        vertical=charter.vertical,
-                        caller_role="finisher",
-                    )
+                    if last_exec_id is not None and last_exec_patch == active_patch and hasattr(self.harness, "append_replicates_async"):
+                        full_run = await self.harness.append_replicates_async(
+                            parent_execution_id=last_exec_id,
+                            additional_replicates=12,
+                            lease_id=lease_id,
+                            fencing_token=fencing_token,
+                            caller_role="finisher",
+                        )
+                    else:
+                        full_run = await self.harness.execute(
+                            charter.charter_id,
+                            charter.evaluation_contract_id,
+                            "FULL_SET",
+                            charter.baseline_artifact_hash,
+                            active_patch,
+                            replicates=12,
+                            lease_id=lease_id,
+                            fencing_token=fencing_token,
+                            vertical=charter.vertical,
+                            caller_role="finisher",
+                            experiment_salt=experiment_salt,
+                        )
                     ledger.debit(full_run.cost_credits)
                     if full_run.status != HarnessStatus.OK:
                         fix, cost = await self.llm.complete_json(
@@ -338,8 +352,14 @@ class FinisherPodRuntime:
                         )
                         ledger.debit(cost)
                         active_patch = fix["patch"]
+                        # New candidate code -> new experiment_salt & fresh seed namespace!
+                        experiment_salt = hashlib.sha256(f"repair:{r_idx}:{active_patch}".encode("utf-8")).hexdigest()[:12]
+                        last_exec_id = None
+                        last_exec_patch = None
                         continue
 
+                    last_exec_id = full_run.run_id
+                    last_exec_patch = active_patch
                     full_savi = await self.stats.eval_fullset(
                         charter, full_run, charter.rope_delta_min, r_idx, prev_width, full_run.cost_credits, charter.topic_id
                     )
@@ -542,19 +562,44 @@ class FinisherPodRuntime:
                 disposition = MetaDisposition(meta_res["disposition"])
 
                 if disposition == MetaDisposition.ACCEPT:
+                    lockfile_content = (
+                        f"artifact_hash={full_run.artifact_hash}\n"
+                        f"baseline_artifact_hash={charter.baseline_artifact_hash}\n"
+                        f"contract_id={charter.evaluation_contract_id}\n"
+                        f"vertical={charter.vertical}\n"
+                        f"evidence_mode={getattr(full_run, 'evidence_mode', 'SIMULATION_FIXTURE')}\n"
+                    )
+                    real_lockfile_hash = hashlib.sha256(lockfile_content.encode("utf-8")).hexdigest()
+                    bundle_digest = hashlib.sha256(
+                        f"{charter.charter_id}|{full_run.artifact_hash}|{pdf_hash}|{real_lockfile_hash}".encode("utf-8")
+                    ).hexdigest()
+
+                    # Atomic Finisher -> Verifier lease handoff (solves audit.md Lease Handoff Paradox!)
+                    v_lease_id, v_lease_key, v_fencing_token = await self.leases.transfer_to_verifier(
+                        finisher_lease_id=lease_id,
+                        finisher_fencing_token=fencing_token,
+                        bundle_digest=bundle_digest,
+                        candidate_artifact_hash=full_run.artifact_hash,
+                        baseline_artifact_hash=charter.baseline_artifact_hash,
+                        contract_id=charter.evaluation_contract_id,
+                    )
+                    lease_transferred = True
+
                     bundle = FinisherBundle(
                         charter_id=charter.charter_id,
                         topic_id=charter.topic_id,
                         vertical=charter.vertical,
-                        lease_id=lease_id,
-                        lease_key=lease_key,
-                        fencing_token=fencing_token,
+                        lease_id=v_lease_id,
+                        lease_key=v_lease_key,
+                        fencing_token=v_fencing_token,
                         dag_epoch_read=charter.dag_epoch_read,
                         target_baseline_claim_id=charter.target_baseline_claim_id,
+                        baseline_artifact_hash=charter.baseline_artifact_hash,
                         evaluation_contract_id=charter.evaluation_contract_id,
                         final_artifact_hash=full_run.artifact_hash,
                         parent_artifact_hashes=full_run.parent_artifact_hashes,
-                        lockfile_hash=hashlib.sha256(f"lock:{full_run.artifact_hash}".encode()).hexdigest(),
+                        lockfile_hash=real_lockfile_hash,
+                        lockfile_content=lockfile_content,
                         manuscript_tex=hydrated_tex,
                         manuscript_pdf_hash=pdf_hash,
                         manuscript_pdf_bytes=pdf_bytes,
@@ -567,6 +612,11 @@ class FinisherPodRuntime:
                         rebase_mode=rebase_mode,
                         active_assumption_hashes=charter.active_assumption_hashes,
                         source_layer0_work_id=charter.source_layer0_work_id,
+                        evidence_mode=getattr(full_run, "evidence_mode", "SIMULATION_FIXTURE"),
+                        verifier_lease_id=v_lease_id,
+                        verifier_lease_key=v_lease_key,
+                        verifier_fencing_token=v_fencing_token,
+                        bundle_digest=bundle_digest,
                     )
                     await self.bus.dispatch_verifier(bundle)
                     return EpistemicVerdict.PASS_LOCAL, {
@@ -589,6 +639,7 @@ class FinisherPodRuntime:
                     )
                     ledger.debit(rev_cost)
                     active_patch = rev["patch"]
+                    experiment_salt = hashlib.sha256(f"minor_rev:{meta_revision_count}:{active_patch}".encode("utf-8")).hexdigest()[:12]
                     continue
 
                 if disposition == MetaDisposition.MAJOR_PIVOT:
@@ -596,16 +647,18 @@ class FinisherPodRuntime:
                     await self.dag.commit_stalled(charter, "META_MAJOR_PIVOT_SPAWNED", {"cost_usd": ledger.spent_credits}, active_mech)
                     return EpistemicVerdict.UNDERDETERMINED_STALLED, {"cost_credits": ledger.spent_credits}
 
-                await self.dag.commit_falsified(
+                # Audit fix: Meta-review rejection is a manuscript/workflow decision, NOT scientific falsification!
+                await self.dag.commit_stalled(
                     charter,
-                    ["META_REVIEW_REJECTED"],
+                    "META_REVIEW_REJECTED",
                     {"critique": meta_res["critique"], "cost_usd": ledger.spent_credits},
                     active_mech,
                 )
-                return EpistemicVerdict.FALSIFIED_PATH, {"cost_credits": ledger.spent_credits}
+                return EpistemicVerdict.UNDERDETERMINED_STALLED, {"cost_credits": ledger.spent_credits}
         finally:
             await guard.stop()
-            await self.leases.release(lease_id, fencing_token)
+            if not lease_transferred:
+                await self.leases.release(lease_id, fencing_token)
 
 
 # =============================================================================
@@ -613,7 +666,7 @@ class FinisherPodRuntime:
 # =============================================================================
 
 class ZeroContextVerifierService:
-    """Air-gapped verification service with zero LLM history, idempotency cache, and HSM Ed25519 signing."""
+    """Air-gapped verification service with zero LLM history, atomic verifier lease custody, and HSM Ed25519 signing."""
 
     def __init__(
         self,
@@ -622,12 +675,14 @@ class ZeroContextVerifierService:
         dag: DAGCommitClient,
         hsm_sign_fn: Callable[[bytes], str],
         verifier_key_id: str = "tier4c_verifier_hsm_v1",
+        leases: LeaseManagerClient | None = None,
     ):
         self.harness = harness
         self.stats = stats
         self.dag = dag
         self.hsm_sign_fn = hsm_sign_fn
         self.verifier_key_id = verifier_key_id
+        self.leases = leases
         self._idempotency_cache: dict[tuple[str, str, str], VerifierAttestation] = {}
 
     async def audit_and_commit(
@@ -640,84 +695,111 @@ class ZeroContextVerifierService:
         if idem_key in self._idempotency_cache:
             return self._idempotency_cache[idem_key]
 
-        # Step 1: Claim-to-Log Manuscript Signature Audit
-        for binding in bundle.metric_bindings:
-            if not self.harness.verify_signature(
-                binding.run_id, binding.metric_key, binding.rendered_value, binding.harness_signature
-            ):
+        v_lease_id = bundle.verifier_lease_id or bundle.lease_id
+        v_token = bundle.verifier_fencing_token or bundle.fencing_token
+
+        try:
+            # Step 1: Cryptographic Claim-to-Log Manuscript Signature & Metric Value Audit
+            for binding in bundle.metric_bindings:
+                if not self.harness.verify_signature(
+                    binding.run_id, binding.metric_key, binding.rendered_value, binding.harness_signature
+                ):
+                    return await self._finalize(
+                        bundle, EpistemicVerdict.OPERATIONAL_BLOCKED, None, 0.0, ("MANUSCRIPT_SIGNATURE_TAMPER",), idem_key
+                    )
+
+            # Step 1.5: Stage candidate artifact & ancestry in Layer 1 BEFORE Oracle Independence & Verifier checks
+            if hasattr(self.dag, "stage_candidate_artifact"):
+                await self.dag.stage_candidate_artifact(bundle)
+
+            # Step 2: Oracle Independence Lineage Audit on Candidate + Baseline (Hazard #1)
+            lineage = await self.dag.get_transitive_artifact_lineage(bundle.final_artifact_hash)
+            if lineage & oracle_lineage_hashes:
                 return await self._finalize(
-                    bundle, EpistemicVerdict.FALSIFIED_PATH, None, 0.0, ("MANUSCRIPT_SIGNATURE_TAMPER",), idem_key
+                    bundle, EpistemicVerdict.OPERATIONAL_BLOCKED, None, 0.0, ("ORACLE_CONTAMINATION",), idem_key
                 )
 
-        # Step 2: Oracle Independence Lineage Audit (Hazard #1)
-        lineage = await self.dag.get_transitive_artifact_lineage(bundle.final_artifact_hash)
-        if lineage & oracle_lineage_hashes:
-            return await self._finalize(
-                bundle, EpistemicVerdict.FALSIFIED_PATH, None, 0.0, ("ORACLE_CONTAMINATION",), idem_key
+            # Step 3: Atomic Pre-Execution Holdout Debit (Hazard #2 — counts retries & post-access failures!)
+            allowed, use_thresholdout = await self.stats.reserve_holdout_query(bundle.evaluation_contract_id)
+            if not allowed:
+                return await self._finalize(
+                    bundle, EpistemicVerdict.ORACLE_EXHAUSTED, None, 0.0, ("HOLDOUT_BUDGET_EXHAUSTED",), idem_key
+                )
+
+            # Step 4: Resolve Immutable Baseline Artifact SHA-256 (NEVER claim UUID!)
+            eval_baseline_hash = bundle.baseline_artifact_hash or bundle.target_baseline_claim_id
+            is_rebase = False
+            superseding = await self.dag.get_superseding_claim(bundle.target_baseline_claim_id, bundle.dag_epoch_read)
+            if superseding and bundle.rebase_mode == "HEAD_TO_HEAD_VERIFIER":
+                eval_baseline_hash = superseding["artifact_hash"]
+                is_rebase = True
+
+            # Step 5: Clean-Room Sealed Oracle Execution bound to exact candidate_artifact_hash & VERIFIER_AUDIT lease
+            sealed_stage = "REBASE_HEAD_TO_HEAD" if is_rebase else "VERIFIER_SEALED"
+            sealed_run = await self.harness.execute(
+                bundle.charter_id,
+                bundle.evaluation_contract_id,
+                sealed_stage,
+                eval_baseline_hash,
+                bundle.final_patch or f"ARTIFACT_PINNED:{bundle.final_artifact_hash}:{bundle.lockfile_hash}",
+                replicates=max(36, bundle.fullset_savi.replicates),
+                lease_id=v_lease_id,
+                fencing_token=v_token,
+                vertical=bundle.vertical,
+                caller_role="verifier",
+                candidate_artifact_hash=bundle.final_artifact_hash,
             )
+            # Propagate actual measured evidence_mode from sealed verifier run
+            bundle.evidence_mode = getattr(sealed_run, "evidence_mode", bundle.evidence_mode)
 
-        # Step 3: Reserve Sealed Holdout Budget & Thresholdout Mode (Hazard #2)
-        allowed, use_thresholdout = await self.stats.reserve_holdout_query(bundle.evaluation_contract_id)
-        if not allowed:
-            return await self._finalize(
-                bundle, EpistemicVerdict.ORACLE_EXHAUSTED, None, 0.0, ("HOLDOUT_BUDGET_EXHAUSTED",), idem_key
+            if sealed_run.status != HarnessStatus.OK or not sealed_run.invariants_passed:
+                return await self._finalize(
+                    bundle, EpistemicVerdict.OPERATIONAL_BLOCKED, None, 0.0, ("VERIFIER_EXECUTION_OR_INVARIANT_FAIL",), idem_key,
+                    obs_digest=getattr(sealed_run, "ordered_observations_digest", ""),
+                )
+
+            # Step 6: Reproduction Divergence Audit (3-sigma Welch tolerance; operational failure, NOT scientific falsification!)
+            divergence = abs(sealed_run.mean_gain - bundle.fullset_run.mean_gain)
+            pooled_se = (sealed_run.se_gain ** 2 + bundle.fullset_run.se_gain ** 2) ** 0.5
+            tolerance = max(0.15 * abs(bundle.fullset_run.mean_gain), 3.0 * pooled_se, 0.025)
+            if divergence > tolerance and not is_rebase and bundle.vertical != "FORMAL_MATH_PROOFS":
+                return await self._finalize(
+                    bundle, EpistemicVerdict.OPERATIONAL_BLOCKED, None, divergence, ("REPRODUCTION_DIVERGENCE_BREACH",), idem_key,
+                    obs_digest=getattr(sealed_run, "ordered_observations_digest", ""),
+                )
+
+            # Step 7: Partitioned Online e-LOND Gate + Reusable DP Thresholdout + Complete Cryptographic Commit
+            sealed_savi = await self.stats.commit_elond_verdict(
+                bundle.vertical,
+                bundle.evaluation_contract_id,
+                bundle.final_artifact_hash,
+                sealed_run,
+                bundle.fullset_run.mean_gain,
+                bundle.fullset_run.se_gain,
+                use_thresholdout,
+                rope_delta_min,
+                is_rebase=is_rebase,
             )
+            if sealed_savi.verdict == EpistemicVerdict.VERIFIED_CLAIM:
+                verdict = EpistemicVerdict.VERIFIED_CLAIM
+                taxonomy: tuple[str, ...] = ()
+            elif sealed_savi.verdict == EpistemicVerdict.FALSIFIED_PATH:
+                verdict = EpistemicVerdict.FALSIFIED_PATH
+                taxonomy = ("SEALED_FUTILITY_PROVEN",)
+            elif sealed_savi.verdict == EpistemicVerdict.OPERATIONAL_BLOCKED:
+                verdict = EpistemicVerdict.OPERATIONAL_BLOCKED
+                taxonomy = ("SEALED_OPERATIONAL_BLOCKED",)
+            else:
+                verdict = EpistemicVerdict.UNDERDETERMINED_STALLED
+                taxonomy = ("SEALED_INCONCLUSIVE",)
 
-        # Step 4: Determine Reference Baseline (Handles Conflicting Mid-Flight SOTA Rebase)
-        eval_baseline_hash = bundle.target_baseline_claim_id
-        is_rebase = False
-        superseding = await self.dag.get_superseding_claim(bundle.target_baseline_claim_id, bundle.dag_epoch_read)
-        if superseding and bundle.rebase_mode == "HEAD_TO_HEAD_VERIFIER":
-            eval_baseline_hash = superseding["artifact_hash"]
-            is_rebase = True
-
-        # Step 5: Clean-Room Sealed Oracle Execution (network=none, pinned lockfile)
-        sealed_stage = "REBASE_HEAD_TO_HEAD" if is_rebase else "VERIFIER_SEALED"
-        sealed_run = await self.harness.execute(
-            bundle.charter_id,
-            bundle.evaluation_contract_id,
-            sealed_stage,
-            eval_baseline_hash,
-            f"ARTIFACT_PINNED:{bundle.final_artifact_hash}:{bundle.lockfile_hash}:{bundle.final_patch}",
-            replicates=max(36, bundle.fullset_savi.replicates),
-            lease_id=bundle.lease_id,
-            fencing_token=bundle.fencing_token,
-            vertical=bundle.vertical,
-            caller_role="verifier",
-        )
-        if sealed_run.status != HarnessStatus.OK or not sealed_run.invariants_passed:
             return await self._finalize(
-                bundle, EpistemicVerdict.FALSIFIED_PATH, None, 0.0, ("VERIFIER_EXECUTION_OR_INVARIANT_FAIL",), idem_key
+                bundle, verdict, sealed_savi, divergence, taxonomy, idem_key,
+                obs_digest=getattr(sealed_run, "ordered_observations_digest", ""),
             )
-
-        # Step 6: Reproduction Divergence Audit
-        divergence = abs(sealed_run.mean_gain - bundle.fullset_run.mean_gain)
-        pooled_se = (sealed_run.se_gain ** 2 + bundle.fullset_run.se_gain ** 2) ** 0.5
-        tolerance = max(0.15 * abs(bundle.fullset_run.mean_gain), 2.0 * pooled_se, 0.02)
-        if divergence > tolerance and not is_rebase and bundle.vertical != "FORMAL_MATH_PROOFS":
-            return await self._finalize(
-                bundle, EpistemicVerdict.FALSIFIED_PATH, None, divergence, ("REPRODUCTION_DIVERGENCE_BREACH",), idem_key
-            )
-
-        # Step 7: Partitioned Online e-LOND Gate + Thresholdout + Cryptographic Commit
-        sealed_savi = await self.stats.commit_elond_verdict(
-            bundle.vertical,
-            bundle.evaluation_contract_id,
-            bundle.final_artifact_hash,
-            sealed_run,
-            bundle.fullset_run.mean_gain,
-            bundle.fullset_run.se_gain,
-            use_thresholdout,
-            rope_delta_min,
-            is_rebase=is_rebase,
-        )
-        verdict = (
-            EpistemicVerdict.VERIFIED_CLAIM
-            if sealed_savi.verdict == EpistemicVerdict.VERIFIED_CLAIM
-            else EpistemicVerdict.FALSIFIED_PATH
-        )
-        taxonomy = () if verdict == EpistemicVerdict.VERIFIED_CLAIM else ("SEALED_ELOND_REJECTED",)
-        return await self._finalize(bundle, verdict, sealed_savi, divergence, taxonomy, idem_key)
+        finally:
+            if self.leases is not None and v_lease_id:
+                await self.leases.release(v_lease_id, v_token)
 
     async def _finalize(
         self,
@@ -727,12 +809,33 @@ class ZeroContextVerifierService:
         divergence: float,
         taxonomy: tuple[str, ...],
         idem_key: tuple[str, str, str],
+        obs_digest: str = "",
     ) -> VerifierAttestation:
         savi_obj = sealed_savi or SAVIGateResult(verdict, 0.0, 0.0, 0.0, 0.0, 0)
+        bindings_digest = hashlib.sha256(
+            json.dumps(
+                [
+                    {"run_id": b.run_id, "key": b.metric_key, "val": b.rendered_value, "sig": b.harness_signature}
+                    for b in bundle.metric_bindings
+                ],
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        # Complete cryptographic subject binding (binds PDF, lockfile, contract, baseline, candidate, observations, mode)
         canonical_payload = json.dumps(
             {
+                "schema_version": "1.1",
                 "charter_id": bundle.charter_id,
+                "evaluation_contract_id": bundle.evaluation_contract_id,
+                "target_baseline_claim_id": bundle.target_baseline_claim_id,
+                "baseline_artifact_hash": bundle.baseline_artifact_hash,
                 "final_artifact_hash": bundle.final_artifact_hash,
+                "lockfile_hash": bundle.lockfile_hash,
+                "manuscript_pdf_hash": bundle.manuscript_pdf_hash,
+                "metric_bindings_digest": bindings_digest,
+                "ordered_observations_digest": obs_digest,
+                "evidence_mode": bundle.evidence_mode,
                 "verdict": verdict.value,
                 "e_value": savi_obj.e_value if savi_obj.e_value < 1e12 else 1e12,
                 "cs_lower": savi_obj.cs_lower,

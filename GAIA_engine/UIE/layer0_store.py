@@ -178,6 +178,7 @@ class Layer0Lakehouse:
         self.csr = CSRCitationGraph()
         self._lock = threading.RLock()
         self._works_cache: dict[str, CanonicalWork] = {}
+        self._last_snapshot_id: int = 0
         self._init_db()
         self._hydrate_memory()
 
@@ -259,6 +260,15 @@ class Layer0Lakehouse:
                     tx_from REAL NOT NULL,
                     PRIMARY KEY (src_work_id, dst_work_id, intent)
                 );
+
+                CREATE TABLE IF NOT EXISTS lakehouse_snapshots (
+                    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    parent_snapshot_id INTEGER,
+                    manifest_digest TEXT NOT NULL,
+                    works_added INTEGER NOT NULL,
+                    total_works INTEGER NOT NULL,
+                    tx_time REAL NOT NULL
+                );
                 """
             )
 
@@ -331,6 +341,45 @@ class Layer0Lakehouse:
 
             self.resolver.hydrate_from_existing(works, merges)
             self.csr.compact()
+            snap_row = conn.execute("SELECT COALESCE(MAX(snapshot_id), 0) AS s FROM lakehouse_snapshots").fetchone()
+            self._last_snapshot_id = int(snap_row["s"]) if snap_row else 0
+
+    def current_snapshot_id(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(snapshot_id), 0) AS s FROM lakehouse_snapshots").fetchone()
+            return int(row["s"]) if row else 0
+
+    def _record_snapshot(self, works_added: int) -> int:
+        with self._connect() as conn:
+            prev = conn.execute("SELECT COALESCE(MAX(snapshot_id), 0) AS s FROM lakehouse_snapshots").fetchone()
+            parent_id = int(prev["s"]) if prev else 0
+            total = int(conn.execute("SELECT COUNT(*) AS c FROM canonical_works").fetchone()["c"])
+            digest = sha256_hex(f"snap:{parent_id}:{works_added}:{total}:{time.time()}")
+            cur = conn.execute(
+                "INSERT INTO lakehouse_snapshots (parent_snapshot_id, manifest_digest, works_added, total_works, tx_time) VALUES (?, ?, ?, ?, ?)",
+                (parent_id, digest, works_added, total, time.time()),
+            )
+            self._last_snapshot_id = int(cur.lastrowid or parent_id + 1)
+            return self._last_snapshot_id
+
+    def _sync_if_stale(self) -> None:
+        """Multi-process Iceberg watermark check: refresh if another process committed a newer snapshot."""
+        with self._lock:
+            db_snap = self.current_snapshot_id()
+            if db_snap > self._last_snapshot_id:
+                self._works_cache.clear()
+                self.resolver = BitemporalEntityResolver()
+                self.csr = CSRCitationGraph()
+                self._hydrate_memory()
+            else:
+                # Also check direct single-work inserts that happened outside batch snapshots
+                with self._connect() as conn:
+                    db_cnt = int(conn.execute("SELECT COUNT(*) AS c FROM canonical_works").fetchone()["c"])
+                if db_cnt != len(self._works_cache):
+                    self._works_cache.clear()
+                    self.resolver = BitemporalEntityResolver()
+                    self.csr = CSRCitationGraph()
+                    self._hydrate_memory()
 
     def ingest_work(self, work: WorkRecord) -> tuple[CanonicalWork, bool]:
         """Ingest a single WorkRecord through Bitemporal Entity Resolution into Layer 0.
@@ -500,9 +549,14 @@ class Layer0Lakehouse:
             return cw, False
 
     def ingest_batch(self, works: Iterable[WorkRecord]) -> dict[str, Any]:
+        return self.ingest_stream(works, batch_size=250)
+
+    def ingest_stream(self, works: Iterable[WorkRecord], batch_size: int = 250) -> dict[str, Any]:
+        """Stream ingestion in bounded micro-batches with Iceberg-style snapshot watermarks."""
         ingested = 0
         merged = 0
         canonical_ids: list[str] = []
+        chunk = 0
         for w in works:
             cw, was_dup = self.ingest_work(w)
             canonical_ids.append(cw.canonical_work_id)
@@ -510,19 +564,28 @@ class Layer0Lakehouse:
                 merged += 1
             else:
                 ingested += 1
+            chunk += 1
+            if chunk >= batch_size:
+                self.csr.compact()
+                self._record_snapshot(ingested)
+                chunk = 0
         self.csr.compact()
+        snap_id = self._record_snapshot(ingested)
         return {
             "ingested_count": ingested,
             "merged_count": merged,
+            "snapshot_id": snap_id,
             "total_layer0_works": len(self._works_cache),
             "canonical_work_ids": canonical_ids,
         }
 
     def get_work(self, work_id: str, as_of_tx: float | None = None) -> CanonicalWork | None:
+        self._sync_if_stale()
         resolved = self.resolver.resolve_alias(work_id, as_of_tx=as_of_tx)
         return self._works_cache.get(resolved)
 
     def has_citation_key(self, key: str) -> bool:
+        self._sync_if_stale()
         if key in self._works_cache:
             return True
         resolved = self.resolver.resolve_alias(key)
@@ -537,6 +600,7 @@ class Layer0Lakehouse:
         return False
 
     def list_works(self, topic_id: str | None = None, vertical: DomainVertical | None = None) -> list[CanonicalWork]:
+        self._sync_if_stale()
         results = list(self._works_cache.values())
         if topic_id is not None:
             results = [w for w in results if w.openalex_topic_id == topic_id]
@@ -552,6 +616,7 @@ class Layer0Lakehouse:
         topic_id: str | None = None,
         alpha_bib: float = 0.65,
     ) -> list[tuple[CanonicalWork, float]]:
+        self._sync_if_stale()
         q_vec = deterministic_embed(query_text, dim=768)
         candidates = self.list_works(topic_id=topic_id, vertical=vertical)
         scored: list[tuple[CanonicalWork, float]] = []
@@ -565,6 +630,7 @@ class Layer0Lakehouse:
 
     def rank_frontier_works(self, topic_id: str, top_n: int = 5) -> list[CanonicalWork]:
         """Rank code-backed or formal-proof-backed works in a topic by citation centrality + recency."""
+        self._sync_if_stale()
         in_deg = self.csr.in_degrees()
         works = self.list_works(topic_id=topic_id)
         scored: list[tuple[float, CanonicalWork]] = []
@@ -590,8 +656,9 @@ class Layer0Lakehouse:
         cited_work_ids: list[str],
         assumptions: list[dict[str, Any]],
         status_tag: str = "VERIFIED_CLAIM",
+        evidence_mode: str = "MEASURED_REAL",
     ) -> CanonicalWork:
-        """Project a committed ScientistTwo VERIFIED_CLAIM or FALSIFIED_PATH back into Layer 0."""
+        """Project a committed ScientistTwo discovery back into Layer 0 with explicit origin & evidence_mode."""
         work = WorkRecord(
             raw_id=f"swarm_{claim_id}",
             source_origin=SourceOrigin.AUTONOMOUS_SWARM,
@@ -607,7 +674,7 @@ class Layer0Lakehouse:
             repo_snapshot=None,
             reported_metrics=metrics,
             assumptions=assumptions,
-            metadata={"claim_id": claim_id, "epistemic_status": status_tag},
+            metadata={"claim_id": claim_id, "epistemic_status": status_tag, "evidence_mode": evidence_mode},
         )
         if code_files:
             from GAIA_engine.UIE.connectors import build_repo_snapshot
@@ -620,4 +687,5 @@ class Layer0Lakehouse:
             )
         cw, _ = self.ingest_work(work)
         self.csr.compact()
+        self._record_snapshot(1)
         return cw

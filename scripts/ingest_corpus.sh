@@ -5,7 +5,11 @@
 # Instantiates the two-layer World Knowledge DAG from a placeholder storage
 # blob corpus and ingests additional external academic corpora / code
 # repositories (OpenAlex, S2ORC, arXiv, bioRxiv/PMC, GitHub/Zenodo JSON/JSONL)
-# into Layer 0 with optional Lazy Frontier Materialization into Layer 1.
+# into Layer 0 (streaming batched ingestion) with optional Lazy Frontier
+# Materialization into Layer 1.
+#
+# By default, metadata-only external baselines remain EXTERNAL_UNREPRODUCED
+# (never promoted to canonical VERIFIED_CLAIM without real execution).
 # =============================================================================
 set -euo pipefail
 
@@ -18,6 +22,8 @@ BLOB_PATH="${GAIA_BLOB_PATH:-${GAIA_ROOT}/storage_blob}"
 ADD_WORK_JSON=""
 ORIGIN="OPENALEX"
 MATERIALIZE_TOP_N="2"
+AUTO_REPRODUCE="0"
+ALLOW_FIXTURE_BASELINE="0"
 SEARCH_QUERY=""
 MATERIALIZE_TOPICS=()
 
@@ -38,6 +44,8 @@ Options:
                             BIORXIV_PMC | CODE_REPO | AUTONOMOUS_SWARM (default: OPENALEX)
   --materialize-top-n N     Top-N frontier works per topic to materialize into Layer 1 (default: 2)
   --materialize-topic ID    Explicitly materialize a specific topic_id (repeatable)
+  --auto-reproduce          Run real isolated baseline reproduction when materializing baselines
+  --allow-fixture-baseline  Tag non-reproduced baselines as FIXTURE_VERIFIED (simulation only)
   --search QUERY            Run dual-space semantic search against Layer 0 after ingestion
   -h, --help                Show this help message and exit
 EOF
@@ -57,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       MATERIALIZE_TOP_N="$2"; shift 2 ;;
     --materialize-topic)
       MATERIALIZE_TOPICS+=("$2"); shift 2 ;;
+    --auto-reproduce)
+      AUTO_REPRODUCE="1"; shift 1 ;;
+    --allow-fixture-baseline)
+      ALLOW_FIXTURE_BASELINE="1"; shift 1 ;;
     --search)
       SEARCH_QUERY="$2"; shift 2 ;;
     -h|--help)
@@ -85,6 +97,8 @@ export GAIA_ARG_ADD_WORK_JSON="${ADD_WORK_JSON}"
 export GAIA_ARG_ORIGIN="${ORIGIN}"
 export GAIA_ARG_MATERIALIZE_TOP_N="${MATERIALIZE_TOP_N}"
 export GAIA_ARG_MATERIALIZE_TOPICS="${MAT_TOPICS_JOINED}"
+export GAIA_ARG_AUTO_REPRODUCE="${AUTO_REPRODUCE}"
+export GAIA_ARG_ALLOW_FIXTURE_BASELINE="${ALLOW_FIXTURE_BASELINE}"
 export GAIA_ARG_SEARCH="${SEARCH_QUERY}"
 
 exec "${PYTHON_BIN}" - <<'PYEOF'
@@ -102,9 +116,16 @@ add_work_json = os.environ["GAIA_ARG_ADD_WORK_JSON"]
 origin = SourceOrigin(os.environ["GAIA_ARG_ORIGIN"])
 mat_top_n = int(os.environ["GAIA_ARG_MATERIALIZE_TOP_N"])
 mat_topics = [t.strip() for t in os.environ["GAIA_ARG_MATERIALIZE_TOPICS"].split(",") if t.strip()]
+auto_reproduce = os.environ["GAIA_ARG_AUTO_REPRODUCE"] == "1"
+allow_fixture_baseline = os.environ["GAIA_ARG_ALLOW_FIXTURE_BASELINE"] == "1"
 search_query = os.environ["GAIA_ARG_SEARCH"]
 
-cluster = GAIASwarmCluster(state_dir=state_dir)
+cluster = GAIASwarmCluster(
+    state_dir=state_dir,
+    enable_real_ml_executor=auto_reproduce,
+    allow_fixture_promotion=allow_fixture_baseline,
+)
+reproduce_fn = cluster._measured_baseline_reproduce if auto_reproduce else None
 report = {}
 
 if add_work_json:
@@ -112,24 +133,38 @@ if add_work_json:
     payload = json.loads(maybe_path.read_text(encoding="utf-8")) if maybe_path.exists() else json.loads(add_work_json)
     records = payload if isinstance(payload, list) else [payload]
     works = [normalize_raw_record(r, default_origin=origin) for r in records]
-    batch = cluster.layer0.ingest_batch(works)
+    batch = cluster.layer0.ingest_stream(works)
     topics = sorted({w.openalex_topic_id for w in works})
     mat_ids = []
     if mat_top_n > 0:
         for tid in topics:
-            lifted = cluster.materializer.materialize_frontier(tid, top_n=mat_top_n, auto_reproduce=True)
+            lifted = cluster.materializer.materialize_frontier(
+                tid,
+                top_n=mat_top_n,
+                auto_reproduce=auto_reproduce,
+                allow_fixture_baseline=allow_fixture_baseline,
+                reproduce_fn=reproduce_fn,
+            )
             mat_ids.extend(c.claim_id for c in lifted)
     report["inline_ingest"] = {**batch, "materialized_claims": mat_ids}
 else:
     report["blob_ingest"] = cluster.ingest_from_blob(
         blob_path=blob_path,
         materialize_top_n=mat_top_n,
+        auto_reproduce=auto_reproduce,
+        allow_fixture_baseline=allow_fixture_baseline,
     )
 
 if mat_topics:
     explicit_mat = {}
     for tid in mat_topics:
-        lifted = cluster.materializer.materialize_frontier(tid, top_n=max(1, mat_top_n), auto_reproduce=True)
+        lifted = cluster.materializer.materialize_frontier(
+            tid,
+            top_n=max(1, mat_top_n),
+            auto_reproduce=auto_reproduce,
+            allow_fixture_baseline=allow_fixture_baseline,
+            reproduce_fn=reproduce_fn,
+        )
         explicit_mat[tid] = [c.claim_id for c in lifted]
     report["explicit_materialization"] = explicit_mat
 

@@ -11,6 +11,7 @@ from GAIA_engine.models import (
     Ed25519KeyPair,
     EpistemicStatus,
     EvaluationContract,
+    EvidenceMode,
     TopicCluster,
     deterministic_embed,
     new_id,
@@ -56,9 +57,15 @@ class LazyFrontierMaterializer:
         topic_id: str,
         top_n: int = 3,
         reproduce_fn: Callable[[ClaimRecord, EvaluationContract], tuple[bool, dict[str, Any]]] | None = None,
-        auto_reproduce: bool = True,
+        auto_reproduce: bool = False,
+        allow_fixture_baseline: bool = False,
     ) -> list[ClaimRecord]:
-        """Lift top-N unmaterialized Layer 0 works in topic_id into Layer 1 baseline claims."""
+        """Lift top-N unmaterialized Layer 0 works in topic_id into Layer 1 baseline claims.
+
+        Audit guarantee: metadata-only records NEVER become canonical VERIFIED_CLAIM.
+        Without a measured reproduce_fn, claims remain EXTERNAL_UNREPRODUCED (or FIXTURE_VERIFIED
+        only when allow_fixture_baseline=True is explicitly requested for fixture/simulation tests).
+        """
         candidates = self.layer0.rank_frontier_works(topic_id=topic_id, top_n=top_n * 2)
         existing_work_ids = {
             c.source_layer0_work_id
@@ -76,22 +83,28 @@ class LazyFrontierMaterializer:
             if auto_reproduce:
                 if reproduce_fn is not None:
                     ok, stats = reproduce_fn(claim, contract)
-                else:
-                    # Default deterministic clean reproduction check (verifies pinned repo & finite reported metric)
+                    ev_mode = EvidenceMode.MEASURED_REAL
+                elif allow_fixture_baseline:
                     ok = work.repo_snapshot is not None or work.vertical == DomainVertical.FORMAL_MATH_PROOFS
                     stats = {
                         "baseline_mean": float(next(iter(work.reported_metrics.values()), 0.70)),
-                        "repro_stage": "BASELINE_REPRO",
-                        "replicates": 3,
+                        "repro_stage": "FIXTURE_BASELINE_STAGED",
+                        "replicates": 0,
                         "reproduced": ok,
                     }
-                sig = self.verifier_key.sign_hex(f"repro:{claim.claim_id}:{ok}".encode("utf-8"))
+                    ev_mode = EvidenceMode.SIMULATION_FIXTURE
+                else:
+                    # Stay EXTERNAL_UNREPRODUCED until a real measured harness reproduction runs!
+                    materialized.append(claim)
+                    continue
+                sig = self.verifier_key.sign_hex(f"repro:{claim.claim_id}:{ok}:{ev_mode.value}".encode("utf-8"))
                 self.dag.promote_external_baseline(
                     claim_id=claim.claim_id,
                     reproduced=ok,
                     verifier_key_id=self.verifier_key.key_id,
                     verifier_signature=sig,
                     repro_stats=stats,
+                    evidence_mode=ev_mode,
                 )
                 refreshed = self.dag.get_claim(claim.claim_id)
                 if refreshed is not None:

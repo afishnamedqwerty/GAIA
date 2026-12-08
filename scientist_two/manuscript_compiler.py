@@ -18,12 +18,7 @@ def _pdf_escape(text: str) -> str:
 
 
 def render_latex_to_pdf_bytes(title: str, hydrated_tex: str) -> bytes:
-    """Pure-Python deterministic PDF 1.4 artifact renderer (valid PDF header, xref, trailer).
-
-    Ensures every VERIFIED_CLAIM emits a genuine, inspectable PDF manuscript artifact
-    even in minimal environments without TeX Live installed.
-    """
-    # Strip LaTeX commands into clean readable lines for PDF stream
+    """Pure-Python deterministic multi-page PDF 1.4 artifact renderer (valid xref, multi-page pagination)."""
     plain = re.sub(r"\\(documentclass|usepackage|begin|end)\{[^}]*\}", "", hydrated_tex)
     plain = re.sub(r"\\section\{([^}]*)\}", r"\n=== \1 ===\n", plain)
     plain = re.sub(r"\\cite\{([^}]*)\}", r"[\1]", plain)
@@ -37,25 +32,45 @@ def render_latex_to_pdf_bytes(title: str, hydrated_tex: str) -> bytes:
             lines.append(stripped[:84])
             stripped = stripped[84:]
         lines.append(stripped)
-    lines = lines[:48]
 
-    stream_ops = ["BT", "/F1 10 Tf", "50 760 Td", "14 TL"]
-    for idx, ln in enumerate(lines):
-        esc = _pdf_escape(ln.encode("ascii", errors="replace").decode("ascii"))
-        if idx == 0:
-            stream_ops.append(f"({esc}) Tj")
-        else:
-            stream_ops.append(f"T* ({esc}) Tj")
-    stream_ops.append("ET")
-    stream_data = "\n".join(stream_ops).encode("latin-1")
+    lines_per_page = 46
+    pages_lines = [lines[i : i + lines_per_page] for i in range(0, max(1, len(lines)), lines_per_page)]
+    num_pages = len(pages_lines)
 
+    # Object numbering: 1=Catalog, 2=Pages, 3=Font, then per page (page_obj_id, content_obj_id)
+    page_obj_ids: list[int] = []
+    page_objs: list[bytes] = []
+    next_id = 4
+    for p_idx, p_lines in enumerate(pages_lines):
+        p_id = next_id
+        c_id = next_id + 1
+        next_id += 2
+        page_obj_ids.append(p_id)
+
+        stream_ops = ["BT", "/F1 10 Tf", "50 760 Td", "14 TL"]
+        footer = f"-- Page {p_idx + 1} of {num_pages} --"
+        for idx, ln in enumerate(p_lines + ["", footer]):
+            esc = _pdf_escape(ln.encode("ascii", errors="replace").decode("ascii"))
+            if idx == 0:
+                stream_ops.append(f"({esc}) Tj")
+            else:
+                stream_ops.append(f"T* ({esc}) Tj")
+        stream_ops.append("ET")
+        stream_data = "\n".join(stream_ops).encode("latin-1")
+
+        page_objs.append(
+            f"{p_id} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {c_id} 0 R /Resources << /Font << /F1 3 0 R >> >> >> endobj\n".encode("latin-1")
+        )
+        page_objs.append(
+            f"{c_id} 0 obj << /Length {len(stream_data)} >> stream\n".encode("latin-1") + stream_data + b"\nendstream endobj\n"
+        )
+
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_obj_ids)
     objects: list[bytes] = [
         b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
-        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
-        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
-        f"4 0 obj << /Length {len(stream_data)} >> stream\n".encode("latin-1") + stream_data + b"\nendstream endobj\n",
-        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
-    ]
+        f"2 0 obj << /Type /Pages /Kids [{kids_str}] /Count {num_pages} >> endobj\n".encode("latin-1"),
+        b"3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ] + page_objs
 
     buf = bytearray(b"%PDF-1.4\n")
     offsets: list[int] = [0]
@@ -140,7 +155,8 @@ class GroundedManuscriptCompiler:
             else:
                 assert savi is not None, f"Missing SAVI result for run '{run_id}'"
                 val = f"{savi.e_value:.2f}" if savi.e_value < 1e12 else "inf"
-            bindings.append(ClaimToLogBinding(match.group(0), run_id, key, val, run.harness_signature))
+            binding_key = key if macro_type == "metric" else f"{macro_type}:{key}"
+            bindings.append(ClaimToLogBinding(match.group(0), run_id, binding_key, val, run.harness_signature))
             return val
 
         hydrated_tex = self.MACRO_PATTERN.sub(_replace, raw_tex_template)

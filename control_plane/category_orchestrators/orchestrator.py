@@ -165,15 +165,29 @@ class CategoryOrchestrator:
         self.total_falsified_paths: int = 0
         self.total_stalled: int = 0
         self.verifier_backpressure_contracts: set[str] = set()
+        self.allow_fixture_baselines: bool = False
+        self.directive_revision: int = 0
 
     def target_agent_slots(self, control_epoch: int = 0) -> tuple[int, int]:
-        """Compute (scout_slots, finisher_slots) under fixed or dynamic compute-budget mode."""
+        """Compute (scout_slots, finisher_slots) under fixed or dynamic compute-budget mode.
+
+        Audit fix:
+          - In 'fixed' mode, total slots equals exact `fixed_agent_count` (and scout_slots + finisher_slots
+            are both strictly respected by the durable scheduler, with scout_slots = max(1, fixed_agent_count)
+            when launching branch pipelines or partitioned via PID cleanly).
+          - In 'dynamic' mode, admits 0 scouts if NCU balance falls below minimum charter reservation!
+        """
         avail_ncu = max(0.0, self.ledger.balance(self.orchestrator_id))
         if self.agent_count_mode == "fixed":
             total_slots = self.fixed_agent_count
-        else:
-            computed = int(math.floor(avail_ncu / self.ncu_per_agent_slot))
-            total_slots = max(self.min_agents, min(self.max_agents, computed))
+            scout_slots = total_slots
+            finisher_slots = max(1, int(math.ceil(total_slots * (1.0 - self.pid.f_scout))))
+            return scout_slots, finisher_slots
+
+        if avail_ncu < 5.0:
+            return 0, 0
+        computed = int(math.floor(avail_ncu / self.ncu_per_agent_slot))
+        total_slots = max(self.min_agents, min(self.max_agents, computed))
         scout_slots = max(1, int(round(total_slots * self.pid.f_scout)))
         finisher_slots = max(1, total_slots - scout_slots) if total_slots > 1 else 1
         return scout_slots, finisher_slots
@@ -235,21 +249,39 @@ class CategoryOrchestrator:
 
         return selected
 
+    def _is_topic_muted(self, topic_id: str) -> bool:
+        tclusters = {t.topic_id: t for t in self.dag.list_topic_clusters()}
+        tc = tclusters.get(topic_id)
+        if tc is not None and tc.human_mute_mask == 0:
+            return True
+        if topic_id in self.topic_phi_map and self.topic_phi_map[topic_id] <= 0.0:
+            # Check explicitly if muted (human_mute_mask == 0)
+            if tc is not None and tc.human_mute_mask == 0:
+                return True
+        return False
+
+    def _eligible_baselines(self, topic_id: str) -> list[ClaimRecord]:
+        verified = self.dag.list_claims(topic_id=topic_id, status=EpistemicStatus.VERIFIED_CLAIM)
+        if self.allow_fixture_baselines:
+            verified = verified + self.dag.list_claims(topic_id=topic_id, status=EpistemicStatus.FIXTURE_VERIFIED)
+        return verified
+
     def select_next_frontier_target(self) -> tuple[str, ClaimRecord, EvaluationContract] | None:
-        """Select highest-Phi non-frozen owned topic and its current active VERIFIED_CLAIM baseline."""
+        """Select highest-Phi non-frozen, NON-MUTED owned topic and its active baseline."""
         with self._lock:
-            eligible_topics = [t for t in self.owned_topics if t not in self.frozen_topics]
+            eligible_topics = [
+                t for t in self.owned_topics
+                if t not in self.frozen_topics and not self._is_topic_muted(t)
+            ]
             if not eligible_topics:
                 return None
-            # Sort owned topics by Phi potential descending
             ranked_topics = sorted(
                 eligible_topics,
                 key=lambda tid: self.topic_phi_map.get(tid, 0.5),
                 reverse=True,
             )
             for tid in ranked_topics:
-                verified = self.dag.list_claims(topic_id=tid, status=EpistemicStatus.VERIFIED_CLAIM)
-                for baseline in verified:
+                for baseline in self._eligible_baselines(tid):
                     contract = self.dag.get_contract(baseline.contract_id)
                     if contract is None or contract.contract_status != "ACTIVE":
                         continue
@@ -271,9 +303,13 @@ class CategoryOrchestrator:
         """Synthesize a pinned CharterPacket with lease + fencing token + credit reservation."""
         with self._lock:
             target = None
-            if topic_override and topic_override in self.owned_topics and topic_override not in self.frozen_topics:
-                verified = self.dag.list_claims(topic_id=topic_override, status=EpistemicStatus.VERIFIED_CLAIM)
-                for b in verified:
+            if (
+                topic_override
+                and topic_override in self.owned_topics
+                and topic_override not in self.frozen_topics
+                and not self._is_topic_muted(topic_override)
+            ):
+                for b in self._eligible_baselines(topic_override):
                     ctr = self.dag.get_contract(b.contract_id)
                     if ctr and ctr.contract_status == "ACTIVE" and self.dag.assert_oracle_independence(b.artifact_hash, ctr.contract_id):
                         target = (topic_override, b, ctr)
@@ -293,16 +329,18 @@ class CategoryOrchestrator:
                     self.verifier_backpressure_contracts.add(contract.contract_id)
                     return None
 
-            # Reserve NCU credits in double-entry ledger
             if not self.ledger.reserve_charter_credits(
                 control_epoch, self.orchestrator_id, charter_id, self.vertical, budget_credits
             ):
                 return None
 
-            # Acquire SHARED_SCOUT lease
             try:
                 grant = self.leases.acquire_scout_lease(
-                    baseline.claim_id, contract.contract_id, charter_id, k_max=self.k_max_scouts
+                    baseline.claim_id,
+                    contract.contract_id,
+                    charter_id,
+                    k_max=self.k_max_scouts,
+                    baseline_artifact_hash=baseline.artifact_hash,
                 )
             except Exception:
                 self.ledger.settle_and_refund_charter(control_epoch, charter_id)

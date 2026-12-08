@@ -16,9 +16,11 @@ class EpistemicVerdict(str, Enum):
     PROMOTE = "PROMOTE"
     PASS_LOCAL = "PASS_LOCAL"
     VERIFIED_CLAIM = "VERIFIED_CLAIM"
+    FIXTURE_VERIFIED = "FIXTURE_VERIFIED"
     FALSIFIED_PATH = "FALSIFIED_PATH"
     INCONCLUSIVE = "INCONCLUSIVE"
     UNDERDETERMINED_STALLED = "UNDERDETERMINED_STALLED"
+    OPERATIONAL_BLOCKED = "OPERATIONAL_BLOCKED"
     REBASE_REQUIRED = "REBASE_REQUIRED"
     ORACLE_EXHAUSTED = "ORACLE_EXHAUSTED"
 
@@ -126,6 +128,13 @@ class SignedExperimentRun:
     surrogate_indep_mean: float | None = None
     plate_controls: tuple[dict[str, float], ...] = ()
     quantile_indicators: dict[str, tuple[float, ...]] = None  # type: ignore[assignment]
+    evidence_mode: str = "SIMULATION_FIXTURE"
+    executor_id: str = ""
+    signer_key_id: str = ""
+    signer_public_key_hex: str = ""
+    dsse_payload_type: str = ""
+    receipt_payload_utf8: str = ""
+    ordered_observations_digest: str = ""
 
 
 @dataclass
@@ -141,6 +150,7 @@ class SAVIGateResult:
     elond_test_index_k: int | None = None
     elond_alpha_k: float | None = None
     pareto_supersedes: bool = True
+    thresholdout_active: bool = False
 
 
 @dataclass
@@ -191,6 +201,13 @@ class FinisherBundle:
     final_patch: str = ""
     active_assumption_hashes: frozenset[str] = frozenset()
     source_layer0_work_id: str | None = None
+    baseline_artifact_hash: str = ""
+    evidence_mode: str = "SIMULATION_FIXTURE"
+    verifier_lease_id: str = ""
+    verifier_lease_key: str = ""
+    verifier_fencing_token: int = 0
+    bundle_digest: str = ""
+    lockfile_content: str = ""
 
 
 @dataclass
@@ -216,6 +233,15 @@ class VerifierAttestation:
 class LeaseManagerClient(Protocol):
     async def renew(self, lease_id: str, fencing_token: int) -> bool: ...
     async def upgrade_to_exclusive(self, charter: CharterPacket, checkpoint: ScoutCheckpoint) -> tuple[str, str, int]: ...
+    async def transfer_to_verifier(
+        self,
+        finisher_lease_id: str,
+        finisher_fencing_token: int,
+        bundle_digest: str,
+        candidate_artifact_hash: str,
+        baseline_artifact_hash: str,
+        contract_id: str,
+    ) -> tuple[str, str, int]: ...
     async def release(self, lease_id: str, fencing_token: int) -> None: ...
 
 
@@ -249,18 +275,27 @@ class ExecutionHarnessClient(Protocol):
         self, charter_id: str, contract_id: str, stage: str,
         baseline_hash: str, intervention_patch: str, replicates: int,
         lease_id: str, fencing_token: int, vertical: str = "ML_AI_SYSTEMS",
-        caller_role: str = "scout",
+        caller_role: str = "scout", candidate_artifact_hash: str | None = None,
+        experiment_salt: str = "", replicate_start_idx: int = 0,
+    ) -> SignedExperimentRun: ...
+    async def append_replicates_async(
+        self, parent_execution_id: str, additional_replicates: int,
+        lease_id: str, fencing_token: int, caller_role: str = "finisher",
     ) -> SignedExperimentRun: ...
     def verify_signature(self, run_id: str, metric_key: str, value: str, sig: str) -> bool: ...
 
 
 class DAGCommitClient(Protocol):
+    async def stage_candidate_artifact(self, bundle: FinisherBundle) -> None: ...
     async def get_transitive_artifact_lineage(self, artifact_hash: str) -> frozenset[str]: ...
     async def verify_layer0_citations(self, citation_keys: list[str]) -> list[str]: ...
     async def commit_falsified(
         self, charter: CharterPacket, taxonomy: list[str], stats: dict[str, Any], mechanism: MechanismSpec | None = None
     ) -> None: ...
     async def commit_stalled(
+        self, charter: CharterPacket, reason: str, stats: dict[str, Any], mechanism: MechanismSpec | None = None
+    ) -> None: ...
+    async def commit_operational_incident(
         self, charter: CharterPacket, reason: str, stats: dict[str, Any], mechanism: MechanismSpec | None = None
     ) -> None: ...
     async def get_superseding_claim(self, claim_id: str, since_epoch: int) -> dict[str, Any] | None: ...

@@ -40,9 +40,11 @@ flowchart TD
 
 | Outcome | Layer 1 Status | Downstream Action |
 | :--- | :--- | :--- |
-| **`PASS`** | `VERIFIED_CLAIM` | Signed by Tier 4C Zero-Context Verifier (Ed25519), committed atomically into Layer 1 (with `DERIVES_FROM` / `SUPERSEDES` or orthogonal `COMPOSITIONAL_MERGE`), and projected with its hydrated LaTeX, compiled PDF 1.4 manuscript, and pinned code bundle back into Layer 0 (`source_origin = AUTONOMOUS_SWARM`). |
-| **`FAIL`** | `FALSIFIED_PATH` | Short-circuited before drafting whenever hard invariants, futility bounds, or ablation attribution fail. Stored as isolated assumption-scoped negative evidence by default (preventing repeated dead ends without poisoning unrelated contexts), or discarded when `--discard-failed` is passed. Reopened automatically if a newer breakthrough invalidates a governing assumption (`INVALIDATED_BY`). |
-| **`INCONCLUSIVE`** | `OPEN_CONJECTURE` → `UNDERDETERMINED_STALLED` | Iteratively refined via additional HMAC-seeded replicates or targeted engineering edits until clearing `PASS`/`FAIL`, bounded strictly by `S3-SGHP`'s joint **Hard TTL + Efficiency-Normalized Variance Contraction ($\eta_r$) + Conjugate Normal EVOI** cutoff. |
+| **`PASS` (Measured)** | `VERIFIED_CLAIM` | Exclusively reserved for `MEASURED_REAL` / `MEASURED_EMULATOR` evidence. Signed by Tier 4C Zero-Context Verifier (Ed25519 binding PDF, lockfile, contract, baseline, candidate, observations, and evidence mode), committed atomically into Layer 1 with a transactional outbox entry, and projected idempotently into Layer 0 (`source_origin = AUTONOMOUS_SWARM`, never projecting `REBASING`). |
+| **`PASS` (Fixture Mode)** | `FIXTURE_VERIFIED` | Synthetic fixture runs are blocked from canonical `VERIFIED_CLAIM` by default (`FixturePromotionBlockedError`). When `--allow-fixture-mode` is explicitly enabled for simulations, they commit strictly into the isolated `FIXTURE_VERIFIED` namespace. |
+| **`FAIL` (Scientific)** | `FALSIFIED_PATH` | Short-circuited before drafting whenever scientific futility or ablation attribution fails. Stored as isolated assumption-scoped negative evidence by default (or discarded with `--discard-failed`), and automatically reopened on `INVALIDATED_BY` assumption cascades. |
+| **Operational / Security Incident** | `OPERATIONAL_BLOCKED` | Infrastructure timeouts, `ORACLE_EXHAUSTED`, reproduction divergence breaches, or signature/lineage tampering are isolated as `OPERATIONAL_BLOCKED` — never polluting scientific `FALSIFIED_PATH` negative priors. |
+| **`INCONCLUSIVE`** | `OPEN_CONJECTURE` → `UNDERDETERMINED_STALLED` | Iteratively refined via `append_replicates` (unchanged patches) or fresh HMAC `experiment_salt` (edited patches), bounded strictly by `S3-SGHP`'s joint **Hard TTL + Efficiency-Normalized Variance Contraction ($\eta_r$) + Conjugate Normal EVOI** cutoff. |
 
 ---
 
@@ -53,10 +55,10 @@ GAIA enforces six non-negotiable invariants across all five subsystems:
 | ID | Invariant | Mechanism |
 | :--- | :--- | :--- |
 | **I1** | **Causal & Dominance Acyclicity** | Reachability enforcement inside `SERIALIZABLE` transactions guarantees `DERIVES_FROM ∪ SUPERSEDES` is strictly a DAG at every epoch. |
-| **I2** | **Oracle Independence** | Materialized transitive closure (`artifact_epistemic_ancestry`) verifies $\mathcal{A}^*_{\text{ep}}(h_{\text{cand}}) \cap \mathcal{A}^*_{\text{ep}}(\mathcal{O}_c) = \emptyset$ in $\mathcal{O}(1)$ before GPU allocation or commit (excluding whitelisted foundational runtimes). |
-| **I3** | **Bitemporal Immutability** | Layer 0 records carry valid-time and transaction-time with append-only `entity_merges`; Layer 1 claims bind exclusively to SHA-256 artifact, span, and lockfile digests. |
-| **I4** | **Fenced Linearizable Ownership** | Monotonic Raft-style `fencing_token` watermarks reject split-brain commits from preempted or GC-paused workers (`StaleFencingTokenError`). |
-| **I5** | **Budgeted Holdout Conservation** | Dual-counter Thresholdout + Rényi DP Holdout Vault (`ACTIVE_EXACT → ACTIVE_THRESHOLDOUT → ROTATING_PROVISIONING → EXHAUSTED_RETIRED`) prevents adaptive holdout overfitting. |
+| **I2** | **Oracle Independence** | Fail-closed materialized transitive closure (`artifact_epistemic_ancestry`) verifies both candidate and baseline artifacts are registered and $\mathcal{A}^*_{\text{ep}}(h) \cap \mathcal{A}^*_{\text{ep}}(\mathcal{O}_c) = \emptyset$ before execution or commit (excluding whitelisted foundational runtimes). |
+| **I3** | **Bitemporal Immutability** | Layer 0 records carry valid-time, transaction-time, Iceberg-style `lakehouse_snapshots` watermarks (multi-process consistent), and append-only `entity_merges`; Layer 1 claims bind exclusively to SHA-256 artifact, lockfile, PDF, and observation digests. |
+| **I4** | **Fenced Linearizable Ownership** | Durable SQLite WAL leases (`RaftLeaseBackend`-ready) with strict-equality `fencing_token` checks and atomic Finisher → `VERIFIER_AUDIT` lease handoff (`transfer_lease_to_verifier`) — zero verifier lease bypass. |
+| **I5** | **Budgeted Holdout Conservation & Warm-Start e-LOND** | Atomic pre-execution debit across SQLite-persisted Thresholdout + Rényi DP Holdout Vault (`Zero-Feedback Confinement`) and warm-start vertical-partitioned e-LOND ($\sum_{k=1}^\infty \gamma_k \le 1$, lowering initial $1/\alpha_{v,1}$ from ~98,000 to ~3,921 without weakening global FDR $\le \alpha_{\text{global}}$). |
 | **I6** | **Assumption-Scoped Retrieval & Rebase** | Negative-evidence prompts retrieve only `FALSIFIED_PATH` records whose assumptions are subsets of active charter assumptions (capped at 15% / 2,400 tokens); mid-flight SOTA updates use AST-orthogonality triage (`COMPOSITIONAL_MERGE` vs. bounded `HEAD_TO_HEAD_VERIFIER` rebase). |
 
 ---
@@ -112,13 +114,19 @@ GAIA/
 │   ├── runtime.py                        # Tier 4A Scout, Tier 4B Finisher, Tier 4C Zero-Context Verifier
 │   └── adapters.py                       # Cross-subsystem client adapters bridging Subsystems 1, 2, 3, and 5
 │
-├── CV_execution_harness/                 # Subsystem 5: Cross-Vertical Execution Harness
+├── CV_execution_harness/                 # Subsystem 5: Standalone Cross-Vertical Execution Harness package
 │   ├── subsystem5.md                     # Technical specification
+│   ├── pyproject.toml                    # Standalone package definition (gaia-execution-harness, zero cross-imports)
+│   ├── Dockerfile                        # Isolated container image containing ONLY the harness runtime
 │   ├── preflight.rego                    # OPA/Rego SPIFFE capability & oracle-independence policy
 │   ├── harness.proto                     # ExecutionHarnessService Protobuf v3 contract
+│   ├── contracts.py                      # Self-contained wire DTOs, Ed25519 crypto & PreFlightContextProvider
 │   ├── security_and_crypto.py            # Pre-flight static/biosecurity gate, HMAC SeedKDF, DSSE Ed25519 attestor
 │   ├── vertical_adapters.py              # All 5 vertical adapters + extensible VerticalAdapterV1 SDK
-│   └── gateway.py                        # Execution FSM, Chaos Canary Suite, HTTP server & remote client
+│   ├── gateway.py                        # Execution FSM, Chaos Canary Suite, HTTP server & remote preflight client
+│   └── cli.py                            # Standalone gaia-harness CLI entrypoint
+│
+├── pyproject.toml                        # Monorepo package definition (gaia-research-swarm)
 │
 ├── storage_blob/
 │   └── seed_corpus.jsonl                 # Placeholder multi-vertical scientific corpus blob (6 seed works)
@@ -159,10 +167,13 @@ All three entrypoints live in `scripts/` as executable Bash scripts (`--help` pr
 Instantiate the two-layer World Knowledge DAG from the placeholder corpus blob (`storage_blob/seed_corpus.jsonl`), add new external JSON/JSONL corpora, or run dual-space semantic search over Layer 0:
 
 ```bash
-# Instantiate World Knowledge DAG from placeholder storage blob and materialize top-2 baselines per topic
+# Instantiate World Knowledge DAG from placeholder storage blob (metadata-only baselines stay EXTERNAL_UNREPRODUCED)
 ./scripts/ingest_corpus.sh --state-dir ./gaia_state --blob-path ./storage_blob --materialize-top-n 2
 
-# Add an additional corpus file or directory later (bitemporal entity resolution deduplicates automatically)
+# Reproduce ML baselines via isolated python3 -I subprocesses (promotes verified baselines as MEASURED_REAL)
+./scripts/ingest_corpus.sh --state-dir ./gaia_state --blob-path ./storage_blob --materialize-top-n 2 --auto-reproduce
+
+# Add an additional corpus file or directory later (streaming ingestion + bitemporal entity resolution)
 ./scripts/ingest_corpus.sh --state-dir ./gaia_state --blob-path /path/to/new_papers.jsonl --origin ARXIV
 
 # Inject a single inline JSON work record and search Layer 0
@@ -174,55 +185,97 @@ Instantiate the two-layer World Knowledge DAG from the placeholder corpus blob (
 
 ### 2. Launch the Cross-Vertical Execution Harness (`scripts/run_harness.sh`)
 
-Run the 6-canary Epistemic Chaos & Red-Team Verification Suite (verifying 100% detection of ML leakage, NaN/nondeterminism, physics energy drift, dual-use biosecurity toxins, bad wet-lab plate $Z'$, systems data races/fuzz failures, and Lean 4 custom axioms/statement tampering), or launch a standalone Execution Harness node that registers with the Meta-Controller cluster:
+Run the 6-canary Epistemic Chaos & Red-Team Verification Suite (isolated from remote preflight to avoid cold-boot deadlocks), or launch separate `UNTRUSTED_WORKER` and air-gapped `SEALED_VERIFIER` harness nodes with distinct per-worker Ed25519 keys, explicit `--advertise-url`, Bearer auth, and `--real-ml-executor`:
 
 ```bash
 # Run the 6-canary Epistemic Chaos Verification Suite
 ./scripts/run_harness.sh --run-chaos-canaries
 
-# Start a standalone CV Execution Harness HTTP/RPC node connected to the Meta-Controller cluster
+# Machine A (Worker Pool): UNTRUSTED_WORKER executing real isolated python3 -I ML benchmarks
 ./scripts/run_harness.sh \
-  --host 127.0.0.1 \
+  --host 0.0.0.0 \
   --port 8765 \
-  --harness-id harness_gpu_01 \
-  --cluster-url http://127.0.0.1:8770 \
-  --state-dir ./gaia_state
+  --advertise-url http://10.0.1.11:8765 \
+  --harness-id worker_gpu_01 \
+  --trust-tier UNTRUSTED_WORKER \
+  --verticals ML_AI_SYSTEMS \
+  --real-ml-executor \
+  --auth-token "$GAIA_AUTH_TOKEN" \
+  --cluster-url http://<meta-controller-host>:8770 \
+  --enforce-remote-preflight
+
+# Machine B (Air-Gapped Verifier Pool): SEALED_VERIFIER holding independent Ed25519 keys & sealed shards
+./scripts/run_harness.sh \
+  --host 0.0.0.0 \
+  --port 8766 \
+  --advertise-url http://10.0.2.21:8766 \
+  --harness-id verifier_enclave_01 \
+  --trust-tier SEALED_VERIFIER \
+  --verticals ML_AI_SYSTEMS \
+  --real-ml-executor \
+  --auth-token "$GAIA_AUTH_TOKEN" \
+  --cluster-url http://<meta-controller-host>:8770 \
+  --enforce-remote-preflight
+```
+
+#### Deploying `CV_execution_harness` Independently on Separate Worker / HPC / Verifier Machines
+
+`CV_execution_harness` is structured as a **zero-cross-subsystem-import** standalone package inside this monorepo (`CV_execution_harness/pyproject.toml`). Remote execution machines never need `GAIA_engine`, `control_plane`, `CV_statistical_gating`, or `scientist_two`:
+
+```bash
+# Option 1: Install only the standalone harness package on a remote worker machine
+pip install ./CV_execution_harness
+gaia-harness --host 0.0.0.0 --port 8765 --advertise-url http://10.0.1.11:8765 \
+  --trust-tier UNTRUSTED_WORKER --real-ml-executor \
+  --cluster-url http://<meta-controller-host>:8770 --enforce-remote-preflight
+
+# Option 2: Build and run the air-gapped harness container image (contains ONLY CV_execution_harness)
+docker build -f CV_execution_harness/Dockerfile -t gaia-execution-harness:latest .
+docker run --rm -p 8765:8765 gaia-execution-harness:latest \
+  --host 0.0.0.0 --port 8765 --advertise-url http://10.0.1.11:8765 \
+  --trust-tier UNTRUSTED_WORKER --real-ml-executor \
+  --cluster-url http://<meta-controller-host>:8770 --enforce-remote-preflight
 ```
 
 ### 3. Run the Autonomous Swarm & Meta-Controller (`scripts/run_swarm.sh`)
 
-Run finite research cycles or launch a persistent autonomous research cluster exposing the live Meta-Controller HTTP steering API:
+Run finite research cycles or launch a persistent autonomous research cluster exposing the live Meta-Controller HTTP steering API (`POST /v1/directives`, `/v1/orchestrators`, `/v1/harnesses/register`, `/v1/preflight/check`, `GET /v1/status`):
 
 ```bash
-# Single steered cycle with fixed agent count per orchestrator (clean JSON output on stdout)
+# Single steered cycle with real isolated ML executor (strict provenance: only MEASURED_REAL -> VERIFIED_CLAIM)
 ./scripts/run_swarm.sh \
   --state-dir ./gaia_state \
   --cycles 1 \
   --api-port 0 \
   --agent-mode fixed \
   --agents-per-orch 2 \
+  --real-ml-executor \
   --steer TOPIC_ML_ATTENTION:4.0 \
-  --direction "Focus on memory-efficient sparse attention and formal martingale bounds"
+  --direction "Focus on memory-efficient sparse attention and quadratic interaction modeling"
 
-# Spin up extra parallel Category Orchestrators with dynamic compute-budgeted agent scaling
+# Multi-vertical simulation run (isolates fixture verticals strictly into FIXTURE_VERIFIED)
 ./scripts/run_swarm.sh \
   --state-dir ./gaia_state \
-  --cycles 2 \
+  --cycles 1 \
   --agent-mode dynamic \
   --budget-ncu 2000.0 \
   --agents-per-orch 4 \
+  --real-ml-executor \
+  --allow-fixture-mode \
   --spawn-orchestrator ML_AI_SYSTEMS:TOPIC_ML_ATTENTION \
-  --spawn-orchestrator PHYSICS_MATERIALS_CHEM:TOPIC_PHYS_ELECTROLYTES \
   --mute TOPIC_ML_QUANTIZATION
 
-# Persistent autonomous daemon connected to the standalone Execution Harness on port 8765
+# Persistent autonomous daemon routed to separate remote UNTRUSTED_WORKER and SEALED_VERIFIER pools
 ./scripts/run_swarm.sh \
   --state-dir ./gaia_state \
   --daemon \
   --cycle-interval-s 10 \
   --api-host 127.0.0.1 \
   --api-port 8770 \
-  --harness-url http://127.0.0.1:8765
+  --harness-url http://10.0.1.11:8765 \
+  --verifier-url http://10.0.2.21:8766 \
+  --auth-token "$GAIA_AUTH_TOKEN" \
+  --real-ml-executor
 ```
 
 ---
