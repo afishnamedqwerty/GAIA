@@ -59,6 +59,12 @@ class HumanDirective:
     hard_mute: bool = False
     half_life_hours: int = 0
     rationale: str = ""
+    scientific_objective: str = ""
+    tenant_id: str = "default"
+    program_id: str = "default"
+    revision: int = 1
+    approval_state: str = "APPROVED"
+    pause_drain: bool = False
     created_at: float = field(default_factory=time.time)
     revoked_at: float | None = None
 

@@ -133,7 +133,8 @@ GAIA/
 ├── scripts/
 │   ├── ingest_corpus.sh                  # Script 1: Universal Ingestion Engine -> World Knowledge DAG
 │   ├── run_swarm.sh                      # Script 2: Autonomous Swarm & Meta-Controller Customization
-│   └── run_harness.sh                    # Script 3: Cross-Vertical Execution Harness Service & Connector
+│   ├── run_harness.sh                    # Script 3: Cross-Vertical Execution Harness Service & Connector
+│   └── install_harness.sh                # Vertical-Adapter-Specific Standalone Harness Installer
 └── tests/
     └── test_gaia_framework.py            # End-to-end & invariant verification suite
 ```
@@ -218,23 +219,38 @@ Run the 6-canary Epistemic Chaos & Red-Team Verification Suite (isolated from re
   --enforce-remote-preflight
 ```
 
-#### Deploying `CV_execution_harness` Independently on Separate Worker / HPC / Verifier Machines
+#### Easy Vertical-Adapter-Specific Install on Separate Worker / HPC / Verifier Machines
 
-`CV_execution_harness` is structured as a **zero-cross-subsystem-import** standalone package inside this monorepo (`CV_execution_harness/pyproject.toml`). Remote execution machines never need `GAIA_engine`, `control_plane`, `CV_statistical_gating`, or `scientist_two`:
+`CV_execution_harness` is a **zero-cross-subsystem-import** standalone package (`CV_execution_harness/pyproject.toml`) with per-vertical optional extras (`[ml]`, `[physics]`, `[bio]`, `[systems]`, `[formal]`, `[all]`). Remote machines install ONLY the chosen vertical adapter — never `GAIA_engine`, `control_plane`, `CV_statistical_gating`, or `scientist_two`:
 
 ```bash
-# Option 1: Install only the standalone harness package on a remote worker machine
-pip install ./CV_execution_harness
-gaia-harness --host 0.0.0.0 --port 8765 --advertise-url http://10.0.1.11:8765 \
-  --trust-tier UNTRUSTED_WORKER --real-ml-executor \
-  --cluster-url http://<meta-controller-host>:8770 --enforce-remote-preflight
+# Option 1 (Recommended): One-command vertical-specific installer + capability manifest + chaos self-check
+./scripts/install_harness.sh --vertical ml --trust-tier UNTRUSTED_WORKER --hardware-class gpu-h100 --accelerator-class nvidia-h100
+./scripts/install_harness.sh --vertical formal --trust-tier SEALED_VERIFIER --venv ~/.venvs/gaia-formal
+./scripts/install_harness.sh --vertical bio --trust-tier UNTRUSTED_WORKER --check --dry-run
 
-# Option 2: Build and run the air-gapped harness container image (contains ONLY CV_execution_harness)
-docker build -f CV_execution_harness/Dockerfile -t gaia-execution-harness:latest .
-docker run --rm -p 8765:8765 gaia-execution-harness:latest \
+# Option 2: Direct pip install with vertical-specific extras
+pip install "./CV_execution_harness[ml]"        # ML & AI Systems isolated subprocess benchmark
+pip install "./CV_execution_harness[physics]"   # Physics, Materials & Chemistry multi-fidelity CV
+pip install "./CV_execution_harness[bio]"       # Comp-Bio offline assay QC & Z'-factor
+pip install "./CV_execution_harness[systems]"   # Algorithms & Distributed Systems benchmarks
+pip install "./CV_execution_harness[formal]"    # Formal Math / Lean 4 & FormalGen proof replay
+pip install "./CV_execution_harness[all]"       # All vertical adapters
+
+# Launch with secret file & --production-strict (rejects missing preflight, creds, or advertise URL)
+gaia-harness --verticals ml --trust-tier UNTRUSTED_WORKER --capability-profile ml-python-benchmark \
+  --real-ml-executor --host 0.0.0.0 --port 8765 --advertise-url http://10.0.1.11:8765 \
+  --auth-token-file /run/secrets/gaia_harness_token \
+  --cluster-url http://<meta-controller-host>:8770 --enforce-remote-preflight --production-strict
+
+# Option 3: Build a minimal per-vertical air-gapped container image
+docker build -f CV_execution_harness/Dockerfile \
+  --build-arg GAIA_VERTICAL_EXTRA=ml --build-arg GAIA_VERTICALS=ml \
+  -t gaia-harness-ml:latest .
+docker run --rm -p 8765:8765 -e GAIA_AUTH_TOKEN="$GAIA_AUTH_TOKEN" gaia-harness-ml:latest \
   --host 0.0.0.0 --port 8765 --advertise-url http://10.0.1.11:8765 \
   --trust-tier UNTRUSTED_WORKER --real-ml-executor \
-  --cluster-url http://<meta-controller-host>:8770 --enforce-remote-preflight
+  --cluster-url http://<meta-controller-host>:8770 --enforce-remote-preflight --production-strict
 ```
 
 ### 3. Run the Autonomous Swarm & Meta-Controller (`scripts/run_swarm.sh`)

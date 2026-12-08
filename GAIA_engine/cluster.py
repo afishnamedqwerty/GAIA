@@ -6,7 +6,21 @@ import time
 from pathlib import Path
 from typing import Any
 
-from GAIA_engine.models import DomainVertical, Ed25519KeyPair, EpistemicStatus, EvidenceMode, TopicCluster
+from GAIA_engine.formalgen import ProofCertificate, ProofDisposition, ProofObligation
+from GAIA_engine.models import (
+    BranchCheckpoint,
+    CapabilityMismatchError,
+    CapabilityRequirement,
+    DomainVertical,
+    Ed25519KeyPair,
+    EpistemicStatus,
+    EvidenceClass,
+    EvidenceMode,
+    PlacementStatus,
+    TopicCluster,
+    new_id,
+    sha256_hex,
+)
 from GAIA_engine.UIE.connectors import StorageBlobConnector
 from GAIA_engine.UIE.layer0_store import Layer0Lakehouse
 from GAIA_engine.UIE.materializer import LazyFrontierMaterializer
@@ -45,11 +59,13 @@ class FleetRoutingHarnessClient:
         fallback_worker: CrossVerticalExecutionHarness,
         fallback_verifier: CrossVerticalExecutionHarness,
         bearer_token: str = "",
+        production_strict: bool = False,
     ):
         self.gmc = gmc
         self.fallback_worker = fallback_worker
         self.fallback_verifier = fallback_verifier
         self.bearer_token = bearer_token
+        self.production_strict = production_strict
         self._remote_clients: dict[str, RemoteExecutionHarnessClient] = {}
         self._run_to_client: dict[str, Any] = {}
 
@@ -69,13 +85,42 @@ class FleetRoutingHarnessClient:
             existing.trusted_public_key_bytes = bytes.fromhex(pub_hex)
         return existing
 
-    def _resolve_target(self, vertical: str, stage: str, caller_role: str) -> Any:
+    def _resolve_target(
+        self,
+        vertical: str,
+        stage: str,
+        caller_role: str,
+        profile_id: str = "",
+        require_measured: bool = False,
+    ) -> tuple[Any, str | None]:
         is_sealed = stage in ("VERIFIER_SEALED", "REBASE_HEAD_TO_HEAD") or caller_role == "verifier"
         tier = TrustTier.SEALED_VERIFIER.value if is_sealed else TrustTier.UNTRUSTED_WORKER.value
-        node = self.gmc.select_harness_for_job(vertical=vertical, trust_tier=tier)
-        if node is not None and not str(node["endpoint_url"]).startswith("inproc://"):
-            return self._get_or_create_remote(node)
-        return self.fallback_verifier if is_sealed else self.fallback_worker
+        placement = self.gmc.place_stage_job(
+            CapabilityRequirement(
+                vertical=DomainVertical(vertical),
+                trust_tier=tier,
+                stage=stage,
+                profile_id=profile_id,
+                require_measured=require_measured or self.production_strict,
+            ),
+            reserve_capacity=True,
+        )
+        if placement.status == PlacementStatus.LEASED and placement.harness_id:
+            node = self.gmc.connected_harnesses.get(placement.harness_id)
+            if node is not None and not str(node["endpoint_url"]).startswith("inproc://"):
+                return self._get_or_create_remote(node), placement.reservation_id
+            if not self.production_strict:
+                return (self.fallback_verifier if is_sealed else self.fallback_worker), placement.reservation_id
+            # In production_strict mode, inproc:// embedded harnesses are strictly prohibited!
+            if placement.reservation_id:
+                self.gmc.dag.release_capacity_slot(placement.reservation_id)
+            raise CapabilityMismatchError(
+                f"WAITING_FOR_CAPABILITY: Embedded in-process fallback disabled in production_strict mode ({vertical}/{tier})"
+            )
+
+        if self.production_strict:
+            raise CapabilityMismatchError(f"{placement.status.value}: {placement.reason}")
+        return (self.fallback_verifier if is_sealed else self.fallback_worker), None
 
     async def execute(
         self,
@@ -92,25 +137,30 @@ class FleetRoutingHarnessClient:
         candidate_artifact_hash: str | None = None,
         experiment_salt: str = "",
         replicate_start_idx: int = 0,
+        profile_id: str = "",
     ) -> Any:
-        client = self._resolve_target(vertical, stage, caller_role)
-        run = await client.execute(
-            charter_id=charter_id,
-            contract_id=contract_id,
-            stage=stage,
-            baseline_hash=baseline_hash,
-            intervention_patch=intervention_patch,
-            replicates=replicates,
-            lease_id=lease_id,
-            fencing_token=fencing_token,
-            vertical=vertical,
-            caller_role=caller_role,
-            candidate_artifact_hash=candidate_artifact_hash,
-            experiment_salt=experiment_salt,
-            replicate_start_idx=replicate_start_idx,
-        )
-        self._run_to_client[run.run_id] = client
-        return run
+        client, cap_res_id = self._resolve_target(vertical, stage, caller_role, profile_id=profile_id)
+        try:
+            run = await client.execute(
+                charter_id=charter_id,
+                contract_id=contract_id,
+                stage=stage,
+                baseline_hash=baseline_hash,
+                intervention_patch=intervention_patch,
+                replicates=replicates,
+                lease_id=lease_id,
+                fencing_token=fencing_token,
+                vertical=vertical,
+                caller_role=caller_role,
+                candidate_artifact_hash=candidate_artifact_hash,
+                experiment_salt=experiment_salt,
+                replicate_start_idx=replicate_start_idx,
+            )
+            self._run_to_client[run.run_id] = client
+            return run
+        finally:
+            if cap_res_id:
+                self.gmc.dag.release_capacity_slot(cap_res_id)
 
     async def append_replicates_async(
         self,
@@ -152,6 +202,8 @@ class GAIASwarmCluster:
         ingest_falsified: bool = True,
         allow_fixture_promotion: bool = False,
         enable_real_ml_executor: bool = False,
+        enable_real_formal_executor: bool = False,
+        production_strict: bool = False,
         llm_router: LLMRouter | None = None,
         seed: int = 2026,
         auth_token: str = "",
@@ -161,6 +213,8 @@ class GAIASwarmCluster:
         self.ingest_falsified = ingest_falsified
         self.allow_fixture_promotion = allow_fixture_promotion
         self.enable_real_ml_executor = enable_real_ml_executor
+        self.enable_real_formal_executor = enable_real_formal_executor
+        self.production_strict = production_strict
         self.remote_harness_url = remote_harness_url
         self.remote_verifier_url = remote_verifier_url
         self.auth_token = auth_token
@@ -195,6 +249,7 @@ class GAIASwarmCluster:
             executor_id="embedded_worker_01",
             trust_tier=TrustTier.UNTRUSTED_WORKER,
             enable_real_ml_executor=enable_real_ml_executor,
+            enable_real_formal_executor=enable_real_formal_executor,
         )
         self.embedded_verifier_harness = CrossVerticalExecutionHarness(
             dag=self.dag,
@@ -202,9 +257,10 @@ class GAIASwarmCluster:
             executor_id="embedded_sealed_verifier_01",
             trust_tier=TrustTier.SEALED_VERIFIER,
             enable_real_ml_executor=enable_real_ml_executor,
+            enable_real_formal_executor=enable_real_formal_executor,
         )
 
-        # Enroll remote endpoints (or local fallback pools) cleanly by trust tier
+        # Enroll remote endpoints (or local dev fallback pools when production_strict=False)
         all_verts = [v.value for v in DomainVertical]
         if remote_harness_url:
             self.gmc.register_harness_node(
@@ -212,9 +268,10 @@ class GAIASwarmCluster:
                 remote_harness_url,
                 all_verts,
                 trust_tier=TrustTier.UNTRUSTED_WORKER.value,
+                evidence_modes={v: ("MEASURED_REAL" if (v == "ML_AI_SYSTEMS" and enable_real_ml_executor) or (v == "FORMAL_MATH_PROOFS" and enable_real_formal_executor) else "SIMULATION_FIXTURE") for v in all_verts},
                 ttl_s=3600.0,
             )
-        else:
+        elif not production_strict:
             tel_w = self.embedded_harness.telemetry_summary()
             self.gmc.register_harness_node(
                 "embedded_worker_01",
@@ -233,9 +290,10 @@ class GAIASwarmCluster:
                 remote_verifier_url,
                 all_verts,
                 trust_tier=TrustTier.SEALED_VERIFIER.value,
+                evidence_modes={v: ("MEASURED_REAL" if (v == "ML_AI_SYSTEMS" and enable_real_ml_executor) or (v == "FORMAL_MATH_PROOFS" and enable_real_formal_executor) else "SIMULATION_FIXTURE") for v in all_verts},
                 ttl_s=3600.0,
             )
-        else:
+        elif not production_strict:
             tel_v = self.embedded_verifier_harness.telemetry_summary()
             self.gmc.register_harness_node(
                 "embedded_sealed_verifier_01",
@@ -253,6 +311,7 @@ class GAIASwarmCluster:
             fallback_worker=self.embedded_harness,
             fallback_verifier=self.embedded_verifier_harness,
             bearer_token=auth_token,
+            production_strict=production_strict,
         )
 
         # Subsystem 4
@@ -449,6 +508,27 @@ class GAIASwarmCluster:
         fin_key = scout_info["finisher_lease_key"]
         fin_token = scout_info["finisher_fencing_token"]
 
+        # Persist durable SCOUT_COMPLETED checkpoint for crash/restart resumability (audit_revision.md §8.1 P1)
+        branch_id = f"br_{charter.charter_id}"
+        self.dag.save_branch_checkpoint(
+            BranchCheckpoint(
+                branch_id=branch_id,
+                charter_id=charter.charter_id,
+                topic_id=charter.topic_id,
+                topic_revision=int(raw_charter.get("topic_revision", 1)),
+                vertical=DomainVertical(charter.vertical),
+                stage_state="SCOUT_COMPLETED",
+                charter_payload={"charter_id": charter.charter_id, "topic_id": charter.topic_id, "contract_id": charter.evaluation_contract_id},
+                scout_checkpoint={
+                    "finisher_lease_id": fin_lease,
+                    "finisher_lease_key": fin_key,
+                    "finisher_fencing_token": fin_token,
+                    "artifact_hash": checkpoint.subset_run.artifact_hash,
+                    "hypothesis": checkpoint.mechanism.causal_hypothesis,
+                },
+            )
+        )
+
         finisher = FinisherPodRuntime(
             llm=self.llm,
             leases=self.lease_adapter,
@@ -483,12 +563,43 @@ class GAIASwarmCluster:
                 "cost_ncu": round(total_cost, 4),
             }
 
-        # Tier 4C Zero-Context Independent Verifier (using atomically transferred VERIFIER_AUDIT lease!)
+        # Persist durable FINISHER_COMPLETED / VERIFIER_PENDING checkpoint before Tier 4C execution
         bundle = fin_info["bundle"]
+        self.dag.save_branch_checkpoint(
+            BranchCheckpoint(
+                branch_id=branch_id,
+                charter_id=charter.charter_id,
+                topic_id=charter.topic_id,
+                topic_revision=int(raw_charter.get("topic_revision", 1)),
+                vertical=DomainVertical(charter.vertical),
+                stage_state="VERIFIER_PENDING",
+                charter_payload={"charter_id": charter.charter_id, "topic_id": charter.topic_id, "contract_id": charter.evaluation_contract_id},
+                finisher_bundle={
+                    "bundle_digest": bundle.bundle_digest,
+                    "final_artifact_hash": bundle.final_artifact_hash,
+                    "verifier_lease_id": bundle.verifier_lease_id,
+                    "verifier_fencing_token": bundle.verifier_fencing_token,
+                },
+            )
+        )
+
+        # Tier 4C Zero-Context Independent Verifier (using atomically transferred VERIFIER_AUDIT lease!)
         attestation = await self.verifier.audit_and_commit(
             bundle=bundle,
             oracle_lineage_hashes=charter.oracle_lineage_hashes,
             rope_delta_min=charter.rope_delta_min,
+        )
+        self.dag.save_branch_checkpoint(
+            BranchCheckpoint(
+                branch_id=branch_id,
+                charter_id=charter.charter_id,
+                topic_id=charter.topic_id,
+                topic_revision=int(raw_charter.get("topic_revision", 1)),
+                vertical=DomainVertical(charter.vertical),
+                stage_state="COMMITTED",
+                charter_payload={"charter_id": charter.charter_id, "topic_id": charter.topic_id, "contract_id": charter.evaluation_contract_id},
+                committed_claim_id=attestation.committed_claim_id,
+            )
         )
         delta_over_rope = attestation.sealed_savi.effect_mean / max(1e-4, charter.rope_delta_min)
         co.record_outcome(
@@ -521,6 +632,86 @@ class GAIASwarmCluster:
             out["effect_mean"] = round(attestation.sealed_savi.effect_mean, 5)
             out["e_value"] = attestation.sealed_savi.e_value if attestation.sealed_savi.e_value < 1e12 else "inf"
         return out
+
+    async def dispatch_auxiliary_formal_obligation(
+        self,
+        obligation: ProofObligation,
+        proof_source: str,
+        parent_charter_id: str,
+        contract_id: str,
+        baseline_artifact_hash: str,
+        lease_id: str,
+        fencing_token: int,
+    ) -> tuple[ProofCertificate, dict[str, Any]]:
+        """Dispatch an explicit auxiliary FORMAL_MATH_PROOFS job (e.g. from a Physics branch) to an approved Lean profile.
+
+        Preserves parent charter vertical untouched while routing proof replay to the formal checker capability.
+        """
+        self.dag.store_proof_obligation(obligation)
+        placement = self.gmc.place_stage_job(
+            CapabilityRequirement(
+                vertical=DomainVertical.FORMAL_MATH_PROOFS,
+                trust_tier=TrustTier.UNTRUSTED_WORKER.value,
+                stage="FULL_SET",
+                profile_id=obligation.checker_capability_id,
+                require_measured=self.production_strict,
+                is_auxiliary=True,
+                auxiliary_operation="formal_proof_check",
+            ),
+            reserve_capacity=True,
+        )
+        if placement.status != PlacementStatus.LEASED:
+            cert = ProofCertificate(
+                certificate_id=new_id("pcert"),
+                obligation_id=obligation.obligation_id,
+                obligation_digest=obligation.digest,
+                disposition=ProofDisposition.UNRESOLVED,
+                proof_bytes_digest=sha256_hex(proof_source),
+                checker_identity="unplaced",
+                toolchain_fingerprint=obligation.toolchain_version,
+                axioms_used=(),
+                unresolved_reason=f"{placement.status.value}:{placement.reason}",
+            )
+            self.dag.store_proof_certificate(cert)
+            return cert, {"placement_status": placement.status.value, "reason": placement.reason}
+
+        try:
+            run = await self.harness_client.execute(
+                charter_id=parent_charter_id,
+                contract_id=contract_id,
+                stage="FULL_SET",
+                baseline_hash=baseline_artifact_hash,
+                intervention_patch=proof_source,
+                replicates=1,
+                lease_id=lease_id,
+                fencing_token=fencing_token,
+                vertical=DomainVertical.FORMAL_MATH_PROOFS.value,
+                caller_role="finisher",
+                profile_id=obligation.checker_capability_id,
+            )
+            if run.status.value == "OK" and run.invariants_passed and run.mean_gain >= 1.0:
+                disp = ProofDisposition.VERIFIED
+                unres = ""
+            else:
+                disp = ProofDisposition.UNRESOLVED
+                unres = f"CHECKER_STATUS:{run.status.value}"
+            cert = ProofCertificate(
+                certificate_id=new_id("pcert"),
+                obligation_id=obligation.obligation_id,
+                obligation_digest=obligation.digest,
+                disposition=disp,
+                proof_bytes_digest=sha256_hex(proof_source),
+                checker_identity=placement.harness_id or "embedded_formal",
+                toolchain_fingerprint=obligation.toolchain_version,
+                axioms_used=obligation.allowed_axioms if disp == ProofDisposition.VERIFIED else (),
+                replay_receipt_signature=run.harness_signature,
+                unresolved_reason=unres,
+            )
+            self.dag.store_proof_certificate(cert)
+            return cert, {"placement_status": placement.status.value, "harness_id": placement.harness_id, "profile_id": placement.profile_id}
+        finally:
+            if placement.reservation_id:
+                self.gmc.dag.release_capacity_slot(placement.reservation_id)
 
     async def _drain_durable_branch_jobs(self, max_jobs: int = 2) -> list[dict[str, Any]]:
         """Consume pending durable SIBLING_PROPOSAL / MAJOR_PIVOT jobs so branch trees genuinely execute."""
@@ -670,15 +861,28 @@ class MetaControllerHTTPServer:
             ep = str(body.get("endpoint_url", ""))
             if "0.0.0.0" in ep:
                 return web.json_response({"error": "UNROUTABLE_ADVERTISE_URL_0_0_0_0"}, status=400)
-            info = self.cluster.gmc.register_harness_node(
-                harness_id=body["harness_id"],
-                endpoint_url=ep,
-                verticals=body.get("verticals", [v.value for v in DomainVertical]),
-                trust_tier=body.get("trust_tier", TrustTier.UNTRUSTED_WORKER.value),
-                public_key_hex=str(body.get("public_key_hex", "")),
-                signer_key_id=str(body.get("signer_key_id", "")),
-                evidence_modes=body.get("evidence_modes", {}),
-            )
+            try:
+                info = self.cluster.gmc.register_harness_node(
+                    harness_id=body["harness_id"],
+                    endpoint_url=ep,
+                    verticals=body.get("verticals", body.get("supported_verticals", [v.value for v in DomainVertical])),
+                    trust_tier=body.get("trust_tier", TrustTier.UNTRUSTED_WORKER.value),
+                    public_key_hex=str(body.get("public_key_hex", "")),
+                    signer_key_id=str(body.get("signer_key_id", "")),
+                    evidence_modes=body.get("evidence_modes", {}),
+                    profile_id=str(body.get("profile_id", "")),
+                    profile_version=int(body.get("profile_version", 1)),
+                    adapter_version=str(body.get("adapter_version", "1.0.0")),
+                    hardware_class=str(body.get("hardware_class", "cpu-standard")),
+                    accelerator_class=str(body.get("accelerator_class", "none")),
+                    isolation_class=str(body.get("isolation_class", "python-isolated-subprocess")),
+                    memory_mib=int(body.get("memory_mib", 4096)),
+                    cpu_cores=int(body.get("cpu_cores", 4)),
+                    max_concurrency=int(body.get("max_concurrency", 4)),
+                    data_policy_id=str(body.get("data_policy_id", "public-benchmark-v1")),
+                )
+            except PermissionError as exc:
+                return web.json_response({"error": str(exc)}, status=403)
             return web.json_response({"registered": True, "harness": info})
 
         async def handle_preflight_check(req: Any) -> Any:
@@ -712,6 +916,19 @@ class MetaControllerHTTPServer:
             ctr = self.cluster.dag.get_contract(contract_id)
             if ctr is not None:
                 holdout_ok = ctr.contract_status == "ACTIVE" and ctr.holdout_queries_used < ctr.holdout_query_budget
+                # Audit revision §5.4: authorize the owning verifier attempt even if it claimed the LAST available slot!
+                if not holdout_ok and caller_role == "verifier":
+                    with self.cluster.dag._connect() as conn:
+                        has_hr = conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name='s3_holdout_reservations'"
+                        ).fetchone()
+                        if has_hr is not None:
+                            active_res = conn.execute(
+                                "SELECT 1 FROM s3_holdout_reservations WHERE contract_id = ? AND status = 'RESERVED' AND expires_at > ? LIMIT 1",
+                                (contract_id, time.time()),
+                            ).fetchone()
+                            if active_res is not None:
+                                holdout_ok = True
                 baseline_ref = float(ctr.primary_metric_spec.get("baseline_reference", 0.70))
             else:
                 # Fail-closed on unknown contract!

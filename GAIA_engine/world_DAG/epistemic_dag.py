@@ -14,6 +14,7 @@ from GAIA_engine.models import (
     ArtifactKind,
     ArtifactRecord,
     AssumptionRecord,
+    BranchCheckpoint,
     ClaimRecord,
     CommitResult,
     CounterfactualPrior,
@@ -24,14 +25,18 @@ from GAIA_engine.models import (
     EdgeKind,
     EpistemicStatus,
     EvaluationContract,
+    EvidenceClass,
     EvidenceMode,
     ExperimentRunRecord,
     FixturePromotionBlockedError,
     OracleCycleViolationError,
     OracleExhaustedError,
+    ResearchProgram,
     SignatureVerificationError,
     StaleFencingTokenError,
+    TopicAdmissionState,
     TopicCluster,
+    TopicRevision,
     canonical_json_bytes,
     compute_footprint_overlap,
     cosine_similarity,
@@ -266,14 +271,122 @@ class EpistemicDAG:
                     updated_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_djobs_type_status ON durable_jobs (job_type, status, priority DESC);
+
+                CREATE TABLE IF NOT EXISTS topic_revisions (
+                    topic_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    research_vertical TEXT NOT NULL,
+                    admission_state TEXT NOT NULL DEFAULT 'APPROVED',
+                    descriptive_tags_json TEXT NOT NULL DEFAULT '[]',
+                    source_span_ids_json TEXT NOT NULL DEFAULT '[]',
+                    classification_provenance TEXT NOT NULL DEFAULT 'registry_approved',
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (topic_id, revision)
+                );
+
+                CREATE TABLE IF NOT EXISTS research_programs (
+                    program_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    authorized_verticals_json TEXT NOT NULL,
+                    authorized_topics_json TEXT NOT NULL DEFAULT '[]',
+                    budget_ncu_cap REAL NOT NULL DEFAULT 1000.0,
+                    policy_revision INTEGER NOT NULL DEFAULT 1,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS branch_checkpoints (
+                    branch_id TEXT PRIMARY KEY,
+                    charter_id TEXT NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    topic_revision INTEGER NOT NULL DEFAULT 1,
+                    vertical TEXT NOT NULL,
+                    stage_state TEXT NOT NULL,
+                    charter_payload_json TEXT NOT NULL DEFAULT '{}',
+                    scout_checkpoint_json TEXT,
+                    finisher_bundle_json TEXT,
+                    holdout_reservation_id TEXT,
+                    committed_claim_id TEXT,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS capacity_reservations (
+                    reservation_id TEXT PRIMARY KEY,
+                    harness_id TEXT NOT NULL,
+                    profile_id TEXT NOT NULL,
+                    attempt_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'RESERVED',
+                    expires_at REAL NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_cap_res_harness ON capacity_reservations (harness_id, status, expires_at);
+
+                CREATE TABLE IF NOT EXISTS formal_mechanisms (
+                    digest TEXT PRIMARY KEY,
+                    mechanism_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    vertical TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS formal_compositions (
+                    digest TEXT PRIMARY KEY,
+                    composition_id TEXT NOT NULL,
+                    feasibility_status TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS proof_obligations (
+                    digest TEXT PRIMARY KEY,
+                    obligation_id TEXT NOT NULL,
+                    composition_digest TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS proof_certificates (
+                    certificate_id TEXT PRIMARY KEY,
+                    obligation_id TEXT NOT NULL,
+                    obligation_digest TEXT NOT NULL,
+                    disposition TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS prediction_links (
+                    link_id TEXT PRIMARY KEY,
+                    certificate_id TEXT NOT NULL,
+                    empirical_claim_id TEXT NOT NULL,
+                    formal_disposition TEXT NOT NULL,
+                    empirical_status TEXT NOT NULL,
+                    model_mismatch_detected INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
                 """
             )
             for tbl in ("claims", "experiment_runs"):
                 cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "evidence_mode" not in cols:
                     conn.execute(f"ALTER TABLE {tbl} ADD COLUMN evidence_mode TEXT NOT NULL DEFAULT 'SIMULATION_FIXTURE'")
+                if "evidence_class" not in cols:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN evidence_class TEXT NOT NULL DEFAULT 'FIXTURE'")
                 if "provenance_json" not in cols:
                     conn.execute(f"ALTER TABLE {tbl} ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{{}}'")
+            tc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(topic_clusters)").fetchall()}
+            if "topic_revision" not in tc_cols:
+                conn.execute("ALTER TABLE topic_clusters ADD COLUMN topic_revision INTEGER NOT NULL DEFAULT 1")
+            if "admission_state" not in tc_cols:
+                conn.execute("ALTER TABLE topic_clusters ADD COLUMN admission_state TEXT NOT NULL DEFAULT 'APPROVED'")
+            ec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(evaluation_contracts)").fetchall()}
+            if "required_capability_id" not in ec_cols:
+                conn.execute("ALTER TABLE evaluation_contracts ADD COLUMN required_capability_id TEXT NOT NULL DEFAULT ''")
+            if "auxiliary_operations_json" not in ec_cols:
+                conn.execute("ALTER TABLE evaluation_contracts ADD COLUMN auxiliary_operations_json TEXT NOT NULL DEFAULT '{}'")
             # Initialize active FDR epoch for every vertical
             for v in DomainVertical:
                 conn.execute(
@@ -324,8 +437,9 @@ class EpistemicDAG:
                     """
                     INSERT INTO topic_clusters
                     (topic_id, parent_topic_id, vertical, assigned_orchestrator_id,
-                     human_boost_weight, human_mute_mask, priority_potential, saturation_score, updated_epoch)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     human_boost_weight, human_mute_mask, priority_potential, saturation_score,
+                     updated_epoch, topic_revision, admission_state)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(topic_id) DO UPDATE SET
                         parent_topic_id = COALESCE(excluded.parent_topic_id, topic_clusters.parent_topic_id),
                         assigned_orchestrator_id = COALESCE(excluded.assigned_orchestrator_id, topic_clusters.assigned_orchestrator_id),
@@ -333,7 +447,9 @@ class EpistemicDAG:
                         human_mute_mask = excluded.human_mute_mask,
                         priority_potential = excluded.priority_potential,
                         saturation_score = excluded.saturation_score,
-                        updated_epoch = excluded.updated_epoch
+                        updated_epoch = excluded.updated_epoch,
+                        topic_revision = MAX(topic_clusters.topic_revision, excluded.topic_revision),
+                        admission_state = excluded.admission_state
                     """,
                     (
                         topic.topic_id,
@@ -345,12 +461,422 @@ class EpistemicDAG:
                         topic.priority_potential,
                         topic.saturation_score,
                         topic.updated_epoch,
+                        topic.topic_revision,
+                        topic.admission_state.value,
+                    ),
+                )
+                # Ensure matching immutable TopicRevision row exists
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO topic_revisions
+                    (topic_id, revision, research_vertical, admission_state, classification_provenance, created_at)
+                    VALUES (?, ?, ?, ?, 'registry_approved', ?)
+                    """,
+                    (topic.topic_id, topic.topic_revision, topic.vertical.value, topic.admission_state.value, time.time()),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def register_topic_revision(self, rev: TopicRevision) -> TopicRevision:
+        """Persist an immutable versioned TopicRevision and synchronize topic_clusters admission state."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO topic_revisions
+                    (topic_id, revision, research_vertical, admission_state, descriptive_tags_json,
+                     source_span_ids_json, classification_provenance, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rev.topic_id,
+                        rev.revision,
+                        rev.research_vertical.value,
+                        rev.admission_state.value,
+                        json.dumps(list(rev.descriptive_tags)),
+                        json.dumps(list(rev.source_span_ids)),
+                        rev.classification_provenance,
+                        rev.created_at,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO topic_clusters
+                    (topic_id, vertical, topic_revision, admission_state, updated_epoch)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(topic_id) DO UPDATE SET
+                        vertical = excluded.vertical,
+                        topic_revision = MAX(topic_clusters.topic_revision, excluded.topic_revision),
+                        admission_state = excluded.admission_state
+                    """,
+                    (rev.topic_id, rev.research_vertical.value, rev.revision, rev.admission_state.value, self.current_epoch()),
+                )
+                conn.execute("COMMIT")
+                return rev
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_latest_topic_revision(self, topic_id: str) -> TopicRevision | None:
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                "SELECT * FROM topic_revisions WHERE topic_id = ? ORDER BY revision DESC LIMIT 1",
+                (topic_id,),
+            ).fetchone()
+            if r is None:
+                return None
+            return TopicRevision(
+                topic_id=r["topic_id"],
+                revision=int(r["revision"]),
+                research_vertical=DomainVertical(r["research_vertical"]),
+                admission_state=TopicAdmissionState(r["admission_state"]),
+                descriptive_tags=tuple(json.loads(r["descriptive_tags_json"])),
+                source_span_ids=tuple(json.loads(r["source_span_ids_json"])),
+                classification_provenance=r["classification_provenance"],
+                created_at=float(r["created_at"]),
+            )
+
+    def register_research_program(self, program: ResearchProgram) -> ResearchProgram:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO research_programs
+                    (program_id, tenant_id, name, authorized_verticals_json, authorized_topics_json,
+                     budget_ncu_cap, policy_revision, active, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        program.program_id,
+                        program.tenant_id,
+                        program.name,
+                        json.dumps([v.value for v in program.authorized_verticals]),
+                        json.dumps(list(program.authorized_topics)),
+                        program.budget_ncu_cap,
+                        program.policy_revision,
+                        1 if program.active else 0,
+                        program.created_at,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return program
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def save_branch_checkpoint(self, cp: BranchCheckpoint) -> None:
+        """Persist durable ScientistTwo stage checkpoint for crash/restart resumability."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO branch_checkpoints
+                    (branch_id, charter_id, topic_id, topic_revision, vertical, stage_state,
+                     charter_payload_json, scout_checkpoint_json, finisher_bundle_json,
+                     holdout_reservation_id, committed_claim_id, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cp.branch_id,
+                        cp.charter_id,
+                        cp.topic_id,
+                        cp.topic_revision,
+                        cp.vertical.value,
+                        cp.stage_state,
+                        json.dumps(cp.charter_payload, default=str),
+                        json.dumps(cp.scout_checkpoint, default=str) if cp.scout_checkpoint is not None else None,
+                        json.dumps(cp.finisher_bundle, default=str) if cp.finisher_bundle is not None else None,
+                        cp.holdout_reservation_id,
+                        cp.committed_claim_id,
+                        time.time(),
                     ),
                 )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    def get_branch_checkpoint(self, branch_id: str) -> BranchCheckpoint | None:
+        with self._lock, self._connect() as conn:
+            r = conn.execute("SELECT * FROM branch_checkpoints WHERE branch_id = ?", (branch_id,)).fetchone()
+            if r is None:
+                return None
+            return BranchCheckpoint(
+                branch_id=r["branch_id"],
+                charter_id=r["charter_id"],
+                topic_id=r["topic_id"],
+                topic_revision=int(r["topic_revision"]),
+                vertical=DomainVertical(r["vertical"]),
+                stage_state=r["stage_state"],
+                charter_payload=json.loads(r["charter_payload_json"]),
+                scout_checkpoint=json.loads(r["scout_checkpoint_json"]) if r["scout_checkpoint_json"] else None,
+                finisher_bundle=json.loads(r["finisher_bundle_json"]) if r["finisher_bundle_json"] else None,
+                holdout_reservation_id=r["holdout_reservation_id"],
+                committed_claim_id=r["committed_claim_id"],
+                updated_at=float(r["updated_at"]),
+            )
+
+    def reserve_capacity_slot(
+        self, harness_id: str, profile_id: str, attempt_id: str, stage: str, max_concurrency: int, ttl_s: float = 300.0
+    ) -> str | None:
+        """Transactional capacity slot reservation honoring max_concurrency across concurrent schedulers."""
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE capacity_reservations SET status = 'EXPIRED' WHERE status = 'RESERVED' AND expires_at < ?",
+                    (now,),
+                )
+                active_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) AS c FROM capacity_reservations WHERE harness_id = ? AND status = 'RESERVED'",
+                        (harness_id,),
+                    ).fetchone()["c"]
+                )
+                if active_cnt >= max(1, max_concurrency):
+                    conn.execute("COMMIT")
+                    return None
+                res_id = new_id("cap")
+                conn.execute(
+                    """
+                    INSERT INTO capacity_reservations
+                    (reservation_id, harness_id, profile_id, attempt_id, stage, status, expires_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?)
+                    """,
+                    (res_id, harness_id, profile_id, attempt_id, stage, now + ttl_s, now),
+                )
+                conn.execute("COMMIT")
+                return res_id
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def release_capacity_slot(self, reservation_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE capacity_reservations SET status = 'RELEASED' WHERE reservation_id = ?",
+                    (reservation_id,),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    # =========================================================================
+    # FormalGen Typed Mechanisms, Compositions, Proof Certificates & Links
+    # =========================================================================
+
+    def store_mechanism_revision(self, mech: Any) -> str:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO formal_mechanisms (digest, mechanism_id, revision, vertical, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mech.digest,
+                        mech.mechanism_id,
+                        mech.revision,
+                        mech.vertical.value,
+                        json.dumps(
+                            {
+                                "name": mech.name,
+                                "source_work_id": mech.source_work_id,
+                                "source_span_id": mech.source_span_id,
+                                "input_ports": [p.to_dict() for p in mech.input_ports],
+                                "output_ports": [p.to_dict() for p in mech.output_ports],
+                                "component_laws": [l.to_dict() for l in mech.component_laws],
+                                "parameter_domains": {k: list(v) for k, v in mech.parameter_domains.items()},
+                                "assumptions": list(mech.assumptions),
+                            }
+                        ),
+                        mech.created_at,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return mech.digest
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def store_composition_revision(self, comp: Any) -> str:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO formal_compositions (digest, composition_id, feasibility_status, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        comp.digest,
+                        comp.composition_id,
+                        comp.feasibility_status.value,
+                        json.dumps(
+                            {
+                                "parent_mechanism_digests": list(comp.parent_mechanism_digests),
+                                "wired_ports": [list(x) for x in comp.wired_ports],
+                                "adapters_used": [a.to_dict() for a in comp.adapters_used],
+                                "shared_parameter_domains": {k: list(v) for k, v in comp.shared_parameter_domains.items()},
+                                "feasibility_witness": comp.feasibility_witness,
+                                "incompatibility_reasons": list(comp.incompatibility_reasons),
+                                "omitted_nonlinear_constraints": list(comp.omitted_nonlinear_constraints),
+                            }
+                        ),
+                        comp.created_at,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return comp.digest
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def store_proof_obligation(self, obl: Any) -> str:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO proof_obligations (digest, obligation_id, composition_digest, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        obl.digest,
+                        obl.obligation_id,
+                        obl.parent_composition_digest,
+                        json.dumps(
+                            {
+                                "property_name": obl.property_name,
+                                "frozen_statement": obl.frozen_statement,
+                                "model_definition_digest": obl.model_definition_digest,
+                                "assumptions_digest": obl.assumptions_digest,
+                                "toolchain_version": obl.toolchain_version,
+                                "allowed_axioms": list(obl.allowed_axioms),
+                                "checker_capability_id": obl.checker_capability_id,
+                            }
+                        ),
+                        obl.created_at,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return obl.digest
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def store_proof_certificate(self, cert: Any) -> str:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO proof_certificates
+                    (certificate_id, obligation_id, obligation_digest, disposition, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cert.certificate_id,
+                        cert.obligation_id,
+                        cert.obligation_digest,
+                        cert.disposition.value,
+                        json.dumps(
+                            {
+                                "proof_bytes_digest": cert.proof_bytes_digest,
+                                "checker_identity": cert.checker_identity,
+                                "toolchain_fingerprint": cert.toolchain_fingerprint,
+                                "axioms_used": list(cert.axioms_used),
+                                "parent_certificate_ids": list(cert.parent_certificate_ids),
+                                "replay_receipt_signature": cert.replay_receipt_signature,
+                                "counterexample_witness": cert.counterexample_witness,
+                                "unresolved_reason": cert.unresolved_reason,
+                            }
+                        ),
+                        cert.created_at,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return cert.certificate_id
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def store_prediction_link(self, link: Any) -> str:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO prediction_links
+                    (link_id, certificate_id, empirical_claim_id, formal_disposition,
+                     empirical_status, model_mismatch_detected, payload_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        link.link_id,
+                        link.certificate_id,
+                        link.empirical_claim_id,
+                        link.formal_disposition.value,
+                        link.empirical_status,
+                        1 if link.model_mismatch_detected else 0,
+                        json.dumps(
+                            {
+                                "prediction_summary": link.prediction_summary,
+                                "protocol_id": link.protocol_id,
+                                "calibration_notes": link.calibration_notes,
+                            }
+                        ),
+                        link.created_at,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return link.link_id
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_proof_certificates(self, disposition: str | None = None) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if disposition:
+                rows = conn.execute("SELECT * FROM proof_certificates WHERE disposition = ?", (disposition,)).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM proof_certificates").fetchall()
+            return [
+                {
+                    "certificate_id": r["certificate_id"],
+                    "obligation_id": r["obligation_id"],
+                    "obligation_digest": r["obligation_digest"],
+                    "disposition": r["disposition"],
+                    **json.loads(r["payload_json"]),
+                }
+                for r in rows
+            ]
+
+    def list_prediction_links(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute("SELECT * FROM prediction_links").fetchall()
+            return [
+                {
+                    "link_id": r["link_id"],
+                    "certificate_id": r["certificate_id"],
+                    "empirical_claim_id": r["empirical_claim_id"],
+                    "formal_disposition": r["formal_disposition"],
+                    "empirical_status": r["empirical_status"],
+                    "model_mismatch_detected": bool(r["model_mismatch_detected"]),
+                    **json.loads(r["payload_json"]),
+                }
+                for r in rows
+            ]
 
     def list_topic_clusters(self, vertical: DomainVertical | None = None) -> list[TopicCluster]:
         with self._lock, self._connect() as conn:
@@ -369,6 +895,8 @@ class EpistemicDAG:
                     priority_potential=r["priority_potential"],
                     saturation_score=r["saturation_score"],
                     updated_epoch=r["updated_epoch"],
+                    topic_revision=int(r["topic_revision"]) if "topic_revision" in r.keys() and r["topic_revision"] else 1,
+                    admission_state=TopicAdmissionState(r["admission_state"]) if "admission_state" in r.keys() and r["admission_state"] else TopicAdmissionState.APPROVED,
                 )
                 for r in rows
             ]
@@ -572,8 +1100,9 @@ class EpistemicDAG:
                         subset_oracle_uri, sealed_oracle_shard_ref, oracle_root_artifact_hashes_json,
                         primary_metric_spec_json, rope_delta_min, pareto_constraints_json,
                         invariants_spec_json, holdout_queries_used, holdout_query_budget,
-                        thresholdout_active, thresholdout_params_json, contract_status, created_epoch
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        thresholdout_active, thresholdout_params_json, contract_status, created_epoch,
+                        required_capability_id, auxiliary_operations_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         contract.contract_id,
@@ -593,6 +1122,8 @@ class EpistemicDAG:
                         json.dumps(contract.thresholdout_params),
                         contract.contract_status,
                         contract.created_epoch or self.current_epoch(),
+                        contract.required_capability_id,
+                        json.dumps(contract.auxiliary_operations),
                     ),
                 )
                 conn.execute("COMMIT")
@@ -692,13 +1223,11 @@ class EpistemicDAG:
         if src_claim_id == dst_claim_id:
             raise AcyclicityViolationError(f"Self-loop disallowed: {src_claim_id}")
 
-        # Invariant I1: Check reachability from dst -> src across DERIVES_FROM / SUPERSEDES
+        # Invariant I1: Unbounded exact reachability check from dst -> src across DERIVES_FROM / SUPERSEDES
         if kind in (EdgeKind.DERIVES_FROM, EdgeKind.SUPERSEDES):
             visited: set[str] = {dst_claim_id}
             queue: deque[str] = deque([dst_claim_id])
-            depth = 0
-            while queue and depth < 1000:
-                depth += 1
+            while queue:
                 curr = queue.popleft()
                 if curr == src_claim_id:
                     raise AcyclicityViolationError(
@@ -842,6 +1371,8 @@ class EpistemicDAG:
         allow_fixture_promotion: bool = False,
         projection_payload: dict[str, Any] | None = None,
         skip_holdout_increment: bool = False,
+        lease_id: str | None = None,
+        expected_bundle_digest: str | None = None,
     ) -> CommitResult:
         """Optimistic MVCC Commit & AST-Orthogonality Rebase Triage (Subsystem 1 Section 4.2)."""
         if claim.evidence_mode == EvidenceMode.SIMULATION_FIXTURE and not allow_fixture_promotion:
@@ -869,7 +1400,7 @@ class EpistemicDAG:
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                # Step 2: Invariant I4 (Strict Equality Fencing Token Validation)
+                # Step 2: Invariant I4 (Strict Equality Fencing Token + Live Lease Subject Validation)
                 wm = conn.execute(
                     "SELECT * FROM lease_fencing_watermarks WHERE lease_key = ?", (lease_key,)
                 ).fetchone()
@@ -877,6 +1408,28 @@ class EpistemicDAG:
                     raise StaleFencingTokenError(
                         f"Lease preempted or token mismatch: token {fencing_token} != watermark {wm['max_fencing_token'] if wm else 'NONE'}"
                     )
+                if lease_id:
+                    # Verify live lease row in the SAME commit transaction (closes preflight-to-commit TOCTOU gap!)
+                    has_al = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='active_leases'"
+                    ).fetchone()
+                    if has_al is not None:
+                        rev = conn.execute(
+                            "SELECT 1 FROM revoked_lease_tokens WHERE lease_id = ?", (lease_id,)
+                        ).fetchone()
+                        al = conn.execute(
+                            "SELECT * FROM active_leases WHERE lease_id = ?", (lease_id,)
+                        ).fetchone()
+                        if rev is not None or al is None:
+                            raise StaleFencingTokenError(f"Lease {lease_id} is no longer active or was revoked")
+                        if int(al["fencing_token"]) != fencing_token or float(al["expires_at"]) < time.time():
+                            raise StaleFencingTokenError(f"Lease {lease_id} expired or fencing token mismatch")
+                        if al["contract_id"] != claim.contract_id:
+                            raise StaleFencingTokenError(f"Lease {lease_id} contract mismatch")
+                        if al["candidate_artifact_hash"] and al["candidate_artifact_hash"] != claim.artifact_hash:
+                            raise StaleFencingTokenError(f"Lease {lease_id} candidate artifact mismatch")
+                        if expected_bundle_digest and al["bundle_digest"] and al["bundle_digest"] != expected_bundle_digest:
+                            raise StaleFencingTokenError(f"Lease {lease_id} bundle digest mismatch")
 
                 # Step 3: Invariant I2 (Fail-Closed Oracle Independence on Candidate + Baseline)
                 base_art = None
@@ -1722,8 +2275,8 @@ class EpistemicDAG:
                 ast_footprint_ops_json, assumption_hashes_json, statistics_json, ablation_attribution_json,
                 failure_taxonomy_json, reopen_trigger_hashes_json, dag_epoch_read, dag_epoch_commit,
                 verifier_key_id, verifier_signature, reproduction_divergence,
-                evidence_mode, provenance_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                evidence_mode, evidence_class, provenance_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 claim.claim_id,
@@ -1752,12 +2305,14 @@ class EpistemicDAG:
                 claim.verifier_signature,
                 claim.reproduction_divergence,
                 claim.evidence_mode.value,
+                claim.evidence_class.value,
                 json.dumps(claim.provenance),
             ),
         )
 
     @staticmethod
     def _row_to_claim(r: sqlite3.Row) -> ClaimRecord:
+        keys = set(r.keys())
         return ClaimRecord(
             claim_id=r["claim_id"],
             topic_id=r["topic_id"],
@@ -1784,12 +2339,14 @@ class EpistemicDAG:
             verifier_key_id=r["verifier_key_id"],
             verifier_signature=r["verifier_signature"],
             reproduction_divergence=r["reproduction_divergence"],
-            evidence_mode=EvidenceMode(r["evidence_mode"]) if "evidence_mode" in r.keys() and r["evidence_mode"] else EvidenceMode.SIMULATION_FIXTURE,
-            provenance=json.loads(r["provenance_json"]) if "provenance_json" in r.keys() and r["provenance_json"] else {},
+            evidence_mode=EvidenceMode(r["evidence_mode"]) if "evidence_mode" in keys and r["evidence_mode"] else EvidenceMode.SIMULATION_FIXTURE,
+            evidence_class=EvidenceClass(r["evidence_class"]) if "evidence_class" in keys and r["evidence_class"] else EvidenceClass.FIXTURE,
+            provenance=json.loads(r["provenance_json"]) if "provenance_json" in keys and r["provenance_json"] else {},
         )
 
     @staticmethod
     def _row_to_contract(r: sqlite3.Row) -> EvaluationContract:
+        keys = set(r.keys())
         return EvaluationContract(
             contract_id=r["contract_id"],
             vertical=DomainVertical(r["vertical"]),
@@ -1808,6 +2365,8 @@ class EpistemicDAG:
             thresholdout_params=json.loads(r["thresholdout_params_json"]),
             contract_status=r["contract_status"],
             created_epoch=int(r["created_epoch"]),
+            required_capability_id=r["required_capability_id"] if "required_capability_id" in keys and r["required_capability_id"] else "",
+            auxiliary_operations=json.loads(r["auxiliary_operations_json"]) if "auxiliary_operations_json" in keys and r["auxiliary_operations_json"] else {},
         )
 
     @staticmethod

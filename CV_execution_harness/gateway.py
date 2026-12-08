@@ -15,6 +15,7 @@ import numpy as np
 from CV_execution_harness.contracts import (
     ClusterPreFlightInfo,
     DomainVertical,
+    EvidenceClass,
     EvidenceMode,
     HarnessRunResult,
     HarnessStatus,
@@ -39,6 +40,7 @@ from CV_execution_harness.vertical_adapters import (
     MLAISystemsAdapter,
     OtherEmpiricalAdapter,
     PhysicsMaterialsChemAdapter,
+    RealFormalProofAdapter,
     RealPythonMLBenchmarkAdapter,
     ReplicateObservation,
     ResourceTelemetry,
@@ -202,6 +204,9 @@ class CrossVerticalExecutionHarness:
         trust_tier: TrustTier = TrustTier.UNTRUSTED_WORKER,
         enabled_verticals: list[DomainVertical] | None = None,
         enable_real_ml_executor: bool = False,
+        enable_real_formal_executor: bool = False,
+        profile_id: str = "",
+        profile_version: int = 1,
     ):
         self.dag = dag
         self.leases = leases
@@ -211,6 +216,8 @@ class CrossVerticalExecutionHarness:
         self.enforce_leases = enforce_leases
         self.executor_id = executor_id or new_id("exec")
         self.trust_tier = trust_tier
+        self.profile_id = profile_id
+        self.profile_version = profile_version
         self._lock = threading.RLock()
 
         all_adapters: dict[DomainVertical, VerticalAdapterV1] = {
@@ -220,7 +227,9 @@ class CrossVerticalExecutionHarness:
             DomainVertical.PHYSICS_MATERIALS_CHEM: PhysicsMaterialsChemAdapter(),
             DomainVertical.COMP_BIO_WETLAB: CompBioWetlabAdapter(),
             DomainVertical.ALGORITHMS_DISTRIBUTED_SYS: AlgorithmsDistributedSysAdapter(),
-            DomainVertical.FORMAL_MATH_PROOFS: FormalMathProofsAdapter(),
+            DomainVertical.FORMAL_MATH_PROOFS: (
+                RealFormalProofAdapter() if enable_real_formal_executor else FormalMathProofsAdapter()
+            ),
             DomainVertical.OTHER_EMPIRICAL: OtherEmpiricalAdapter(),
         }
         if enabled_verticals is not None:
@@ -375,7 +384,8 @@ class CrossVerticalExecutionHarness:
         valid_ok, val_errs = adapter.validate_payload(payload_text)
         if not valid_ok:
             rec.state = "FAILED"
-            rec.status = HarnessStatus.INVARIANT_BREACH.value
+            is_sec = any("DIGEST_MISMATCH" in e or "SECURITY" in e for e in val_errs)
+            rec.status = HarnessStatus.SECURITY_VIOLATION.value if is_sec else HarnessStatus.INVARIANT_BREACH.value
             rec.invariants = [InvariantCheckResult("PAYLOAD_VALIDATION", False, 1.0, 0.0, ";".join(val_errs))]
             rec.sanitized_trace = DiagnosticSanitizer.sanitize(f"PAYLOAD_INVALID: {val_errs}", stage)
             return self._attest_and_store(rec)
@@ -545,12 +555,33 @@ class CrossVerticalExecutionHarness:
             "ncu": float(tel_dict.get("total_ncu_consumed", 0.1)),
         }
 
+        adapter = self.adapters.get(rec.vertical)
+        ev_class = adapter.evidence_class.value if adapter is not None else EvidenceClass.FIXTURE.value
+        signed_metric_series = [round(d, 8) if math.isfinite(d) else None for d in deltas]
+        signed_ood_series = [
+            round(o.ood_delta, 8) if math.isfinite(o.ood_delta) else None
+            for o in rec.observations
+            if o.ood_delta is not None
+        ]
+        signed_surr_series = [
+            round(o.surrogate_delta, 8) if math.isfinite(o.surrogate_delta) else None
+            for o in rec.observations
+            if o.surrogate_delta != 0.0
+        ]
+        signed_q_ind: dict[str, list[float]] = {}
+        for o in rec.observations:
+            for k_q, v_q in o.quantile_hits.items():
+                signed_q_ind.setdefault(k_q, []).append(round(float(v_q), 6))
+
         payload = {
-            "schema_version": "1.1",
+            "schema_version": "1.2",
             "execution_id": rec.execution_id,
             "executor_id": rec.executor_id,
+            "profile_id": self.profile_id or f"default-{rec.vertical.value.lower()}",
+            "profile_version": self.profile_version,
             "trust_tier": self.trust_tier.value,
             "evidence_mode": rec.evidence_mode,
+            "evidence_class": ev_class,
             "charter_id": rec.charter_id,
             "evaluation_contract_id": rec.contract_id,
             "vertical": rec.vertical.value,
@@ -558,7 +589,12 @@ class CrossVerticalExecutionHarness:
             "baseline_artifact_hash": rec.baseline_artifact_hash,
             "candidate_artifact_hash": rec.candidate_artifact_hash,
             "seed_manifest_hash": seed_manifest,
+            "ordered_observation_ids": [f"{rec.execution_id}:obs:{o.replicate_idx}" for o in rec.observations],
             "ordered_observations_digest": obs_digest,
+            "metric_series": signed_metric_series,
+            "ood_series": signed_ood_series,
+            "surrogate_series": signed_surr_series,
+            "quantile_indicators": signed_q_ind,
             "status": rec.status,
             "mean_gain": round(mean_gain, 6),
             "se_gain": round(se_gain, 6),
@@ -727,7 +763,10 @@ class CrossVerticalExecutionHarness:
             plate_controls=plates,
             quantile_indicators=q_ind,
             evidence_mode=rec.evidence_mode,
+            evidence_class=self.adapters[rec.vertical].evidence_class.value if rec.vertical in self.adapters else EvidenceClass.FIXTURE.value,
             executor_id=rec.executor_id,
+            profile_id=self.profile_id or f"default-{rec.vertical.value.lower()}",
+            profile_version=self.profile_version,
             signer_key_id=self.attestor.keypair.key_id,
             signer_public_key_hex=self.attestor.keypair.public_hex(),
             dsse_payload_type=rec.envelope.payload_type if rec.envelope else "",
@@ -1059,40 +1098,62 @@ class RemoteExecutionHarnessClient:
         raw_bytes = raw_utf8.encode("utf-8")
         sig = str(d.get("harness_signature", ""))
 
-        # Immediately verify Ed25519 DSSE envelope on receipt arrival if public key is available
+        # Audit revision §3.2: Verify Ed25519 DSSE envelope FIRST and read statistical measurements
+        # strictly from the cryptographically verified signed receipt payload (never trusting unsigned outer JSON!)
+        signed_parsed: dict[str, Any] | None = None
         if pub_bytes and pt and raw_bytes and sig:
             env = DSSEEnvelope(pt, raw_bytes, str(d.get("signer_key_id", "")), sig)
             if not DSSEAttestor().verify_envelope(env, public_key_bytes=pub_bytes):
-                raise ValueError(f"DSSE Ed25519 signature verification failed for remote run {d['run_id']}")
-            self._receipts[d["run_id"]] = (pt, raw_bytes, pub_bytes)
+                raise ValueError(f"DSSE Ed25519 signature verification failed for remote run {d.get('run_id')}")
+            signed_parsed = json.loads(raw_utf8)
+            self._receipts[signed_parsed["execution_id"]] = (pt, raw_bytes, pub_bytes)
+        elif self.trusted_public_key_bytes is not None:
+            raise ValueError("Missing DSSE receipt envelope or signature from pinned remote harness")
+
+        src = signed_parsed if signed_parsed is not None else d
+        run_id = str(src.get("execution_id", d["run_id"]))
+        raw_series = src.get("metric_series", d["metric_series"])
+        metric_series = tuple(float("nan") if x is None else float(x) for x in raw_series)
+        raw_ood = src.get("ood_series", d.get("ood_series", []))
+        ood_series = tuple(float("nan") if x is None else float(x) for x in raw_ood)
+        raw_surr = src.get("surrogate_series", d.get("surrogate_series", []))
+        surr_series = tuple(float("nan") if x is None else float(x) for x in raw_surr)
+        raw_q = src.get("quantile_indicators", d.get("quantile_indicators", {})) or {}
+        q_ind = {k: tuple(float(v) for v in vals) for k, vals in raw_q.items()}
+        invs = list(src.get("invariants", d["invariant_details"]))
+        status_val = HarnessStatus(str(src.get("status", d["status"])))
+        invariants_passed = all(bool(i.get("passed", False)) for i in invs) and status_val == HarnessStatus.OK
 
         return HarnessRunResult(
-            run_id=d["run_id"],
-            stage=d["stage"],
-            status=HarnessStatus(d["status"]),
-            artifact_hash=d["artifact_hash"],
-            parent_artifact_hashes=tuple(d["parent_artifact_hashes"]),
-            metric_series=tuple(d["metric_series"]),
-            mean_gain=float(d["mean_gain"]),
-            se_gain=float(d["se_gain"]),
-            resource_vector=dict(d["resource_vector"]),
-            invariants_passed=bool(d["invariants_passed"]),
-            invariant_details=list(d["invariant_details"]),
-            truncated_stderr=str(d["truncated_stderr"]),
-            cost_credits=float(d["cost_credits"]),
+            run_id=run_id,
+            stage=str(src.get("stage", d["stage"])),
+            status=status_val,
+            artifact_hash=str(src.get("candidate_artifact_hash", d["artifact_hash"])),
+            parent_artifact_hashes=(str(src.get("baseline_artifact_hash", "")),) if src.get("baseline_artifact_hash") else tuple(d["parent_artifact_hashes"]),
+            metric_series=metric_series,
+            mean_gain=float(src.get("mean_gain", d["mean_gain"])),
+            se_gain=float(src.get("se_gain", d["se_gain"])),
+            resource_vector=dict(src.get("resource_vector", d["resource_vector"])),
+            invariants_passed=invariants_passed,
+            invariant_details=invs,
+            truncated_stderr=str(d.get("truncated_stderr", "")),
+            cost_credits=float(src.get("resource_vector", {}).get("ncu", d.get("cost_credits", 0.1))),
             harness_signature=sig,
-            ood_series=tuple(d.get("ood_series", [])),
-            surrogate_series=tuple(d.get("surrogate_series", [])),
+            ood_series=ood_series,
+            surrogate_series=surr_series,
             surrogate_indep_mean=d.get("surrogate_indep_mean"),
             plate_controls=tuple(d.get("plate_controls", [])),
-            quantile_indicators={k: tuple(v) for k, v in (d.get("quantile_indicators") or {}).items()},
-            evidence_mode=str(d.get("evidence_mode", EvidenceMode.SIMULATION_FIXTURE.value)),
-            executor_id=str(d.get("executor_id", "")),
+            quantile_indicators=q_ind,
+            evidence_mode=str(src.get("evidence_mode", d.get("evidence_mode", EvidenceMode.SIMULATION_FIXTURE.value))),
+            evidence_class=str(src.get("evidence_class", d.get("evidence_class", EvidenceClass.FIXTURE.value))),
+            executor_id=str(src.get("executor_id", d.get("executor_id", ""))),
+            profile_id=str(src.get("profile_id", d.get("profile_id", ""))),
+            profile_version=int(src.get("profile_version", d.get("profile_version", 1))),
             signer_key_id=str(d.get("signer_key_id", "")),
             signer_public_key_hex=pub_hex,
             dsse_payload_type=pt,
             receipt_payload_utf8=raw_utf8,
-            ordered_observations_digest=str(d.get("ordered_observations_digest", "")),
+            ordered_observations_digest=str(src.get("ordered_observations_digest", d.get("ordered_observations_digest", ""))),
         )
 
     async def execute(

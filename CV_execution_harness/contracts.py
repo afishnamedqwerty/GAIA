@@ -37,9 +37,89 @@ class EvidenceMode(str, Enum):
     MEASURED_REAL = "MEASURED_REAL"
 
 
+class EvidenceClass(str, Enum):
+    FIXTURE = "FIXTURE"
+    MEASURED_SYNTHETIC_BENCHMARK = "MEASURED_SYNTHETIC_BENCHMARK"
+    MODEL_SIMULATION = "MODEL_SIMULATION"
+    MEASURED_EXTERNAL = "MEASURED_EXTERNAL"
+    FORMAL_CERTIFICATE = "FORMAL_CERTIFICATE"
+
+
 class TrustTier(str, Enum):
     UNTRUSTED_WORKER = "UNTRUSTED_WORKER"
     SEALED_VERIFIER = "SEALED_VERIFIER"
+
+
+# Authoritative vertical adapter catalog used by vertical-specific installer, CLI & Docker builds
+VERTICAL_ADAPTER_CATALOG: dict[str, dict[str, Any]] = {
+    "ml": {
+        "vertical": DomainVertical.ML_AI_SYSTEMS,
+        "extra": "ml",
+        "default_profile_id": "ml-python-benchmark",
+        "adapter_version": "1.1.0",
+        "supports_measured_real": True,
+        "description": "ML & AI Systems isolated Python/NumPy/GPU benchmark adapter",
+    },
+    "physics": {
+        "vertical": DomainVertical.PHYSICS_MATERIALS_CHEM,
+        "extra": "physics",
+        "default_profile_id": "physics-sim-cv",
+        "adapter_version": "1.0.0",
+        "supports_measured_real": False,
+        "description": "Physics, Materials & Chemistry multi-fidelity control-variate adapter",
+    },
+    "bio": {
+        "vertical": DomainVertical.COMP_BIO_WETLAB,
+        "extra": "bio",
+        "default_profile_id": "compbio-offline-qc",
+        "adapter_version": "1.0.0",
+        "supports_measured_real": False,
+        "description": "Computational Biology offline assay QC & Z'-factor adapter (no unattended wet-lab dispatch)",
+    },
+    "systems": {
+        "vertical": DomainVertical.ALGORITHMS_DISTRIBUTED_SYS,
+        "extra": "systems",
+        "default_profile_id": "systems-latency-benchmark",
+        "adapter_version": "1.0.0",
+        "supports_measured_real": False,
+        "description": "Algorithms & Distributed Systems latency/throughput/fuzzing adapter",
+    },
+    "formal": {
+        "vertical": DomainVertical.FORMAL_MATH_PROOFS,
+        "extra": "formal",
+        "default_profile_id": "lean-formal-checker",
+        "adapter_version": "1.1.0",
+        "supports_measured_real": True,
+        "description": "Formal Math & FormalGen Lean 4 / proof-certificate replay adapter",
+    },
+    "other": {
+        "vertical": DomainVertical.OTHER_EMPIRICAL,
+        "extra": "all",
+        "default_profile_id": "other-empirical-sdk",
+        "adapter_version": "1.0.0",
+        "supports_measured_real": False,
+        "description": "Extensible VerticalAdapterV1 SDK for custom empirical domains",
+    },
+}
+
+
+def resolve_vertical_tokens(raw_tokens: str) -> list[DomainVertical]:
+    """Parse friendly vertical aliases ('ml,formal') or full enum names ('ML_AI_SYSTEMS')."""
+    if not raw_tokens or raw_tokens.strip().lower() == "all":
+        return list(DomainVertical)
+    out: list[DomainVertical] = []
+    for tok in raw_tokens.split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        low = t.lower()
+        if low in VERTICAL_ADAPTER_CATALOG:
+            v = VERTICAL_ADAPTER_CATALOG[low]["vertical"]
+        else:
+            v = DomainVertical(t.upper())
+        if v not in out:
+            out.append(v)
+    return out
 
 
 def sha256_hex(data: bytes | str) -> str:
@@ -128,8 +208,12 @@ class HarnessRunResult:
     plate_controls: tuple[dict[str, float], ...] = ()
     quantile_indicators: dict[str, tuple[float, ...]] = field(default_factory=dict)
     evidence_mode: str = EvidenceMode.SIMULATION_FIXTURE.value
+    evidence_class: str = EvidenceClass.FIXTURE.value
     executor_id: str = ""
+    profile_id: str = ""
+    profile_version: int = 1
     signer_key_id: str = ""
+    signer_key_version: int = 1
     signer_public_key_hex: str = ""
     dsse_payload_type: str = ""
     receipt_payload_utf8: str = ""

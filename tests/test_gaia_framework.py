@@ -14,23 +14,43 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from GAIA_engine.cluster import GAIASwarmCluster, MetaControllerHTTPServer
+from GAIA_engine.formalgen import (
+    ComponentLaw,
+    FeasibilityStatus,
+    LawProvenance,
+    MechanismRevision,
+    PredictionEvaluationLink,
+    ProofDisposition,
+    ProofObligation,
+    TypedAdapterMap,
+    TypedPort,
+    compose_and_screen_mechanisms,
+)
 from GAIA_engine.models import (
     AcyclicityViolationError,
     ArtifactKind,
     ArtifactRecord,
+    CapabilityMismatchError,
+    CapabilityProfile,
+    CapabilityRequirement,
     ClaimRecord,
+    CrossVerticalOwnershipError,
     DomainVertical,
     Ed25519KeyPair,
     EdgeKind,
     EpistemicStatus,
     EvaluationContract,
+    EvidenceClass,
     EvidenceMode,
     FixturePromotionBlockedError,
     OracleCycleViolationError,
     OracleExhaustedError,
+    PlacementStatus,
     SourceOrigin,
     StaleFencingTokenError,
+    TopicAdmissionState,
     TopicCluster,
+    TopicRevision,
     WorkRecord,
     deterministic_embed,
     new_id,
@@ -1063,3 +1083,397 @@ def test_three_main_cli_scripts(tmp_path: Path):
     assert out2["cycles_executed"] == 1
     assert out2["latest_cycle"]["canonical_verified_claims"] >= 1
     assert out2["latest_cycle"]["verified_claims"] >= 3
+
+
+# =============================================================================
+# Audit Revision P0/P1 Acceptance Tests (audit_revision.md §8.1 & §8.2)
+# =============================================================================
+
+def test_revision_p0_cross_vertical_ownership_and_topic_admission(tmp_path: Path):
+    """Verify cross-vertical ownership rejection, WAITING_FOR_CLASSIFICATION gating, and no silent exact-topic fallback."""
+    cluster = GAIASwarmCluster(state_dir=tmp_path / "adm_state", allow_fixture_promotion=True)
+    cluster.ingest_from_blob(ROOT / "storage_blob", materialize_top_n=1, allow_fixture_baseline=True)
+
+    # 1. ML orchestrator CANNOT own existing ALGORITHMS_DISTRIBUTED_SYS topic (fixes audit_revision.md §1.1 probe!)
+    with pytest.raises(CrossVerticalOwnershipError, match="CROSS_VERTICAL_OWNERSHIP_VIOLATION"):
+        cluster.gmc.spawn_orchestrator(
+            vertical=DomainVertical.ML_AI_SYSTEMS,
+            topics=["TOPIC_SYS_CONSENSUS"],
+            transfer_ownership=True,
+        )
+
+    # 2. Ambiguous topic in WAITING_FOR_CLASSIFICATION cannot be admitted or owned
+    cluster.dag.register_topic_revision(
+        TopicRevision(
+            topic_id="TOPIC_AMBIGUOUS_NEW",
+            revision=1,
+            research_vertical=DomainVertical.ML_AI_SYSTEMS,
+            admission_state=TopicAdmissionState.WAITING_FOR_CLASSIFICATION,
+            classification_provenance="heuristic_unconfirmed",
+        )
+    )
+    with pytest.raises(CrossVerticalOwnershipError, match="TOPIC_NOT_APPROVED"):
+        cluster.gmc.spawn_orchestrator(
+            vertical=DomainVertical.ML_AI_SYSTEMS,
+            topics=["TOPIC_AMBIGUOUS_NEW"],
+        )
+
+    # 3. Exact-topic charter synthesis NEVER silently switches to another topic when requested topic is muted/ineligible
+    cluster.gmc.run_control_epoch()
+    ml_co = next(co for co in cluster.gmc.orchestrators.values() if co.vertical == DomainVertical.ML_AI_SYSTEMS)
+    cluster.gmc.upsert_human_directive("TOPIC_ML_QUANTIZATION", boost_weight=0.0, hard_mute=True)
+    res_muted = ml_co.synthesize_scout_charter(control_epoch=1, topic_override="TOPIC_ML_QUANTIZATION")
+    assert res_muted is None
+    assert ml_co.last_admission_rejection is not None
+    assert ml_co.last_admission_rejection["topic_id"] == "TOPIC_ML_QUANTIZATION"
+    assert ml_co.last_admission_rejection["reason"] == "TOPIC_HARD_MUTED"
+
+
+def test_revision_p0_capability_scheduler_three_exemplar_routes_and_limits(tmp_path: Path):
+    """Verify hard-match capability placement across 3 exemplar routes, capacity limits, key rotation, and strict mode."""
+    cluster = GAIASwarmCluster(state_dir=tmp_path / "cap_state", production_strict=True)
+
+    # Enroll 3 distinct exemplar capability profiles (+ 1 unapproved + 1 fixture-only)
+    cluster.gmc.enroll_capability_profile(
+        CapabilityProfile(
+            harness_id="gpu_ml_node_1", profile_id="ml-gpu-benchmark", profile_version=2,
+            vertical=DomainVertical.ML_AI_SYSTEMS, trust_tier="UNTRUSTED_WORKER",
+            endpoint_url="http://10.0.1.11:8765", adapter_version="1.1.0",
+            supported_stages=("SUBSET", "FULL_SET", "ABLATION"),
+            evidence_modes=("MEASURED_REAL",), hardware_class="gpu-h100", accelerator_class="nvidia-h100",
+            isolation_class="kata-microvm", memory_mib=32768, cpu_cores=16, max_concurrency=1,
+            data_policy_id="ml-public-v1", approved=True, public_key_hex="11" * 32, signer_key_id="k_ml_1",
+        )
+    )
+    cluster.gmc.enroll_capability_profile(
+        CapabilityProfile(
+            harness_id="bio_qc_node_1", profile_id="compbio-microscopy-qc", profile_version=1,
+            vertical=DomainVertical.COMP_BIO_WETLAB, trust_tier="UNTRUSTED_WORKER",
+            endpoint_url="http://10.0.1.12:8765", adapter_version="1.0.0",
+            supported_stages=("SUBSET", "FULL_SET"),
+            evidence_modes=("MEASURED_REAL",), hardware_class="cpu-highmem",
+            isolation_class="read-only-container", memory_mib=65536, cpu_cores=16, max_concurrency=2,
+            data_policy_id="approved-offline-microscopy-v1", approved=True, public_key_hex="22" * 32,
+        )
+    )
+    cluster.gmc.enroll_capability_profile(
+        CapabilityProfile(
+            harness_id="sys_lat_node_1", profile_id="systems-queue-latency", profile_version=3,
+            vertical=DomainVertical.ALGORITHMS_DISTRIBUTED_SYS, trust_tier="UNTRUSTED_WORKER",
+            endpoint_url="http://10.0.1.13:8765", adapter_version="1.0.0",
+            supported_stages=("SUBSET", "FULL_SET"),
+            evidence_modes=("MEASURED_REAL",), hardware_class="baremetal-xeon",
+            isolation_class="isolated-benchmark-host", memory_mib=16384, cpu_cores=8, max_concurrency=2,
+            data_policy_id="sys-bench-v1", approved=True, public_key_hex="33" * 32,
+        )
+    )
+    cluster.gmc.enroll_capability_profile(
+        CapabilityProfile(
+            harness_id="ml_unapproved_fixture", profile_id="ml-gpu-benchmark", profile_version=2,
+            vertical=DomainVertical.ML_AI_SYSTEMS, trust_tier="UNTRUSTED_WORKER",
+            endpoint_url="http://10.0.1.99:8765", evidence_modes=("SIMULATION_FIXTURE",),
+            hardware_class="gpu-h100", approved=False,
+        )
+    )
+
+    # 1. Three exemplar routes deterministically land on their exact approved pools
+    r_ml = cluster.gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ML_AI_SYSTEMS, trust_tier="UNTRUSTED_WORKER", stage="FULL_SET",
+            profile_id="ml-gpu-benchmark", min_profile_version=2, required_hardware_class="gpu-h100",
+            min_memory_mib=16384, required_data_policy_id="ml-public-v1", require_measured=True,
+        )
+    )
+    assert r_ml.status == PlacementStatus.LEASED and r_ml.harness_id == "gpu_ml_node_1"
+
+    r_bio = cluster.gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.COMP_BIO_WETLAB, trust_tier="UNTRUSTED_WORKER", stage="FULL_SET",
+            profile_id="compbio-microscopy-qc", required_data_policy_id="approved-offline-microscopy-v1",
+            require_measured=True,
+        )
+    )
+    assert r_bio.status == PlacementStatus.LEASED and r_bio.harness_id == "bio_qc_node_1"
+
+    r_sys = cluster.gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ALGORITHMS_DISTRIBUTED_SYS, trust_tier="UNTRUSTED_WORKER", stage="FULL_SET",
+            profile_id="systems-queue-latency", min_profile_version=3,
+            required_isolation_class="isolated-benchmark-host", require_measured=True,
+        )
+    )
+    assert r_sys.status == PlacementStatus.LEASED and r_sys.harness_id == "sys_lat_node_1"
+
+    # 2. Capacity saturation -> WAITING_FOR_CAPACITY, then LEASED after release!
+    r_ml_busy = cluster.gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ML_AI_SYSTEMS, trust_tier="UNTRUSTED_WORKER", stage="FULL_SET",
+            profile_id="ml-gpu-benchmark", require_measured=True,
+        )
+    )
+    assert r_ml_busy.status == PlacementStatus.WAITING_FOR_CAPACITY
+    assert r_ml.reservation_id is not None
+    cluster.dag.release_capacity_slot(r_ml.reservation_id)
+    r_ml_after = cluster.gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ML_AI_SYSTEMS, trust_tier="UNTRUSTED_WORKER", stage="FULL_SET",
+            profile_id="ml-gpu-benchmark", require_measured=True,
+        )
+    )
+    assert r_ml_after.status == PlacementStatus.LEASED
+
+    # 3. Missing hardware/policy/sealed pool -> WAITING_FOR_CAPABILITY (no silent downgrade!)
+    r_no_sealed = cluster.gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ML_AI_SYSTEMS, trust_tier="SEALED_VERIFIER", stage="VERIFIER_SEALED",
+            require_measured=True,
+        )
+    )
+    assert r_no_sealed.status == PlacementStatus.WAITING_FOR_CAPABILITY
+
+    # Production strict FleetRoutingHarnessClient refuses embedded fallback when no sealed pool exists
+    with pytest.raises(CapabilityMismatchError, match="WAITING_FOR_CAPABILITY"):
+        asyncio.run(
+            cluster.harness_client.execute(
+                "chr_strict", "ctr_strict", "VERIFIER_SEALED", sha256_hex("b"), "PATCH_V1", 3,
+                "l1", 1, vertical="ML_AI_SYSTEMS", caller_role="verifier",
+            )
+        )
+
+    # 4. Heartbeat/re-registration cannot escalate trust_tier or silently replace enrolled key; key rotation retains history
+    with pytest.raises(PermissionError, match="cannot escalate trust_tier"):
+        cluster.gmc.register_harness_node(
+            "gpu_ml_node_1", "http://10.0.1.11:8765", ["ML_AI_SYSTEMS"], trust_tier="SEALED_VERIFIER"
+        )
+    new_v = cluster.gmc.rotate_harness_key("gpu_ml_node_1", "aa" * 32, "k_ml_2")
+    assert new_v == 2
+    prof = cluster.gmc.enrolled_profiles["gpu_ml_node_1:ml-gpu-benchmark"]
+    assert prof.key_history[1] == "11" * 32 and prof.key_history[2] == "aa" * 32
+
+
+def test_revision_p0_concurrent_elond_single_ledger_and_last_holdout_slot(tmp_path: Path):
+    """Verify two live engines on one SQLite DB allocate distinct e-LOND k values and handle the LAST holdout slot."""
+    db_path = tmp_path / "shared_s3.sqlite"
+    dag = EpistemicDAG(db_path)
+    gate_a = StatisticalGatingEngine(dag=dag)
+    gate_b = StatisticalGatingEngine(dag=dag)
+
+    # 1. Two independent live StatisticalGatingEngine instances allocate strictly distinct k = 1, 2, 3, 4
+    r1 = gate_a.elond.test_and_commit(DomainVertical.ML_AI_SYSTEMS, e_value=10.0)
+    r2 = gate_b.elond.test_and_commit(DomainVertical.ML_AI_SYSTEMS, e_value=10.0)
+    r3 = gate_a.elond.test_and_commit(DomainVertical.ML_AI_SYSTEMS, e_value=5000.0)
+    r4 = gate_b.elond.test_and_commit(DomainVertical.ML_AI_SYSTEMS, e_value=10.0)
+    assert [r1["elond_test_index_k"], r2["elond_test_index_k"], r3["elond_test_index_k"], r4["elond_test_index_k"]] == [1, 2, 3, 4]
+
+    # 2. Single transactional holdout reservation handles LAST available slot cleanly!
+    ora_h = sha256_hex("last_slot_oracle")
+    dag.register_artifact_with_ancestry(ArtifactRecord(ora_h, ArtifactKind.DATASET_SHARD, "kms://last"))
+    dag.register_evaluation_contract(
+        EvaluationContract(
+            contract_id="ctr_last_slot", vertical=DomainVertical.ML_AI_SYSTEMS,
+            harness_image_digest="sha256:h", subset_oracle_uri="s://s", sealed_oracle_shard_ref="kms://last",
+            oracle_root_artifact_hashes=(ora_h,), primary_metric_spec={"name": "acc"},
+            rope_delta_min=0.02, pareto_constraints={}, invariants_spec={}, holdout_query_budget=2,
+        )
+    )
+    gate_a.vault.provision_shard("ctr_last_slot", sample_size_n=50, tolerance_tau_gen=0.05)
+    gate_a.vault.shards["ctr_last_slot"].max_total_queries_m = 2
+    gate_a.vault._persist_shard(gate_a.vault.shards["ctr_last_slot"], is_active=True)
+
+    res1 = gate_a.vault.create_holdout_reservation("ctr_last_slot", attempt_id="att_1")
+    res2 = gate_a.vault.create_holdout_reservation("ctr_last_slot", attempt_id="att_2")  # LAST slot!
+    res3 = gate_a.vault.create_holdout_reservation("ctr_last_slot", attempt_id="att_3")  # Exhausted!
+    assert res1["allowed"] is True
+    assert res2["allowed"] is True
+    assert res3["allowed"] is False and res3["error"] == "ORACLE_EXHAUSTED"
+
+    # Owning attempt that claimed the LAST slot can still evaluate and consume its reservation!
+    ev2 = gate_a.vault.evaluate_holdout_query(
+        "ctr_last_slot", val_mean_delta=0.10, holdout_mean_delta=0.10,
+        already_debited=True, reservation_id=res2["reservation_id"],
+    )
+    assert ev2["allowed"] is True
+
+
+def test_revision_p0_real_submitted_bytes_execution_and_signed_receipt_integrity(tmp_path: Path):
+    """Verify RealPythonMLBenchmarkAdapter executes actual submitted candidate Python bytes and rejects digest mismatch."""
+    harness = CrossVerticalExecutionHarness(enforce_leases=False, enable_real_ml_executor=True)
+    base_h = sha256_hex("ml_real_bytes_base")
+
+    # Candidate A: linear features only (weak accuracy gain ~0.0)
+    cand_linear = "RIDGE_REG = 1.0\ndef transform_features(X):\n    return np.hstack([X, np.ones((len(X), 1))])\n"
+    sha_lin = sha256_hex(cand_linear)
+
+    # Candidate B: genuine quadratic interaction features (strong measured accuracy gain > +0.08!)
+    cand_quad = (
+        "RIDGE_REG = 0.5\n"
+        "def transform_features(X):\n"
+        "    return np.hstack([X, np.ones((len(X), 1)), (X[:, 0] * X[:, 1])[:, None], (X[:, 2] * X[:, 3])[:, None]])\n"
+    )
+    sha_quad = sha256_hex(cand_quad)
+
+    r_lin = harness.submit_experiment(
+        "c_lin", "ctr_bytes", DomainVertical.ML_AI_SYSTEMS, "FULL_SET",
+        base_h, f"# SHA256:{sha_lin}\n{cand_linear}", 6, "l1", 1, caller_role="finisher",
+    )
+    r_quad = harness.submit_experiment(
+        "c_quad", "ctr_bytes", DomainVertical.ML_AI_SYSTEMS, "FULL_SET",
+        base_h, f"# SHA256:{sha_quad}\n{cand_quad}", 6, "l2", 2, caller_role="finisher",
+    )
+    assert r_lin.status == HarnessStatus.OK.value
+    assert r_quad.status == HarnessStatus.OK.value
+    assert abs(float(r_lin.receipt_payload["mean_gain"])) < 0.01
+    assert float(r_quad.receipt_payload["mean_gain"]) > 0.08
+    assert r_quad.receipt_payload["evidence_class"] == EvidenceClass.MEASURED_SYNTHETIC_BENCHMARK.value
+
+    # Digest mismatch rejected BEFORE executing candidate bytes!
+    bad_digest = "0" * 64
+    r_bad = harness.submit_experiment(
+        "c_bad", "ctr_bytes", DomainVertical.ML_AI_SYSTEMS, "FULL_SET",
+        base_h, f"# SHA256:{bad_digest}\n{cand_quad}", 3, "l3", 3, caller_role="finisher",
+    )
+    assert r_bad.status == HarnessStatus.SECURITY_VIOLATION.value
+
+    # RemoteExecutionHarnessClient reads metrics strictly from the verified signed DSSE payload, ignoring unsigned outer tamper!
+    run_res = harness._record_to_signed_run(r_quad)
+    wire = HarnessHTTPServer._serialize_run(run_res)
+    wire["mean_gain"] = 0.9999  # Tamper unsigned outer JSON field!
+    wire["metric_series"] = [0.9999] * 6
+    client = RemoteExecutionHarnessClient("http://127.0.0.1:9999", trusted_public_key_hex=harness.attestor.keypair.public_hex())
+    verified = client._deserialize_and_verify(wire)
+    assert abs(verified.mean_gain - float(r_quad.receipt_payload["mean_gain"])) < 1e-6
+    assert verified.mean_gain < 0.5
+
+
+def test_revision_p1_formalgen_pilot_and_auxiliary_lean_routing(tmp_path: Path):
+    """Verify FormalGen semantic port screening, feasibility witness, auxiliary Lean routing, unresolved proofs, and model mismatch separation."""
+    # 1. Semantic port mismatch (equal unit 'Pa' does NOT imply equivalent meaning!) -> UNSAT
+    mech_pressure = MechanismRevision(
+        mechanism_id="mech_hydro", revision=1, vertical=DomainVertical.PHYSICS_MATERIALS_CHEM,
+        name="Hydrostatic Compression Law", source_work_id="cw_1", source_span_id="sp_1",
+        input_ports=(TypedPort("p_in", "volumetric_strain", "volumetric strain", "1", "1", domain_min=0.0, domain_max=0.2),),
+        output_ports=(TypedPort("p_out", "hydrostatic_pressure", "isotropic hydrostatic pressure", "M L^-1 T^-2", "Pa", domain_min=1e5, domain_max=1e8),),
+        component_laws=(ComponentLaw("law_bulk", "P = K * eps_v", LawProvenance.STANDARD),),
+        parameter_domains={"temperature_K": (250.0, 400.0)},
+    )
+    mech_shear = MechanismRevision(
+        mechanism_id="mech_shear", revision=1, vertical=DomainVertical.PHYSICS_MATERIALS_CHEM,
+        name="Plastic Shear Yield", source_work_id="cw_2", source_span_id="sp_2",
+        input_ports=(TypedPort("s_in", "shear_stress", "deviatoric shear stress", "M L^-1 T^-2", "Pa", domain_min=1e4, domain_max=1e7),),
+        output_ports=(TypedPort("s_out", "plastic_strain_rate", "strain rate", "T^-1", "s^-1"),),
+        component_laws=(ComponentLaw("law_yield", "eps_dot = A * tau^n", LawProvenance.REPORTED),),
+        parameter_domains={"temperature_K": (300.0, 500.0)},
+    )
+    comp_bad = compose_and_screen_mechanisms(mech_pressure, mech_shear, port_wiring=[("p_out", "s_in")])
+    assert comp_bad.feasibility_status == FeasibilityStatus.UNSAT
+    assert any("SEMANTIC_QUANTITY_MISMATCH" in r for r in comp_bad.incompatibility_reasons)
+
+    # 2. Valid typed composition with explicit TypedAdapterMap -> SAT + interior feasibility witness
+    adapter = TypedAdapterMap(
+        adapter_id="ad_mohr_coulomb", src_quantity_id="hydrostatic_pressure", dst_quantity_id="shear_stress",
+        src_unit="Pa", dst_unit="Pa", scale_factor=0.25, offset=0.0, justified_by_law="Mohr-Coulomb mu=0.25",
+    )
+    comp_ok = compose_and_screen_mechanisms(
+        mech_pressure, mech_shear, port_wiring=[("p_out", "s_in")], adapters={("p_out", "s_in"): adapter}
+    )
+    assert comp_ok.feasibility_status == FeasibilityStatus.SAT
+    assert 300.0 <= comp_ok.feasibility_witness["temperature_K"] <= 400.0
+
+    # 3. Auxiliary Lean obligation from a Physics branch routes to approved lean-formal-checker profile & keeps proof separate from empirical disagreement
+    async def _run_formal() -> None:
+        cluster = GAIASwarmCluster(
+            state_dir=tmp_path / "fg_state", enable_real_formal_executor=True, allow_fixture_promotion=True
+        )
+        cluster.dag.store_mechanism_revision(mech_pressure)
+        cluster.dag.store_mechanism_revision(mech_shear)
+        cluster.dag.store_composition_revision(comp_bad)
+        cluster.dag.store_composition_revision(comp_ok)
+
+        # Enroll approved formal checker capability profile
+        tel_w = cluster.embedded_harness.telemetry_summary()
+        cluster.gmc.enroll_capability_profile(
+            CapabilityProfile(
+                harness_id="embedded_worker_01", profile_id="lean-formal-checker", profile_version=1,
+                vertical=DomainVertical.FORMAL_MATH_PROOFS, trust_tier="UNTRUSTED_WORKER",
+                endpoint_url="inproc://worker", supported_stages=("SUBSET", "FULL_SET"),
+                evidence_modes=("MEASURED_REAL",), approved=True,
+                public_key_hex=tel_w["signer_public_key_hex"], signer_key_id=tel_w["signer_key_id"],
+            )
+        )
+        cluster.ingest_from_blob(ROOT / "storage_blob", materialize_top_n=1, allow_fixture_baseline=True)
+        phys_base = cluster.dag.list_claims(topic_id="TOPIC_PHYS_ELECTROLYTES")[0]
+        grant = cluster.leases.acquire_finisher_lease(
+            phys_base.claim_id, phys_base.contract_id, "fg_cluster", "chr_phys_parent",
+            baseline_artifact_hash=phys_base.artifact_hash,
+        )
+
+        # Dispatch valid theorem obligation
+        obl_ok = ProofObligation(
+            obligation_id="obl_mohr_monotonic", parent_composition_digest=comp_ok.digest,
+            property_name="monotonic_shear_bound",
+            frozen_statement="theorem mohr_bound (P : Real) (h : P >= 0) : 0.25 * P >= 0 := by linarith",
+            model_definition_digest=comp_ok.digest, assumptions_digest=sha256_hex("T in [300, 400]"),
+        )
+        cert_ok, route_info = await cluster.dispatch_auxiliary_formal_obligation(
+            obl_ok, obl_ok.frozen_statement, "chr_phys_parent", phys_base.contract_id,
+            phys_base.artifact_hash, grant.lease_id, grant.fencing_token,
+        )
+        assert route_info["profile_id"] == "lean-formal-checker"
+        assert cert_ok.disposition == ProofDisposition.VERIFIED
+
+        # Dispatch unresolved obligation (contains 'sorry') -> UNRESOLVED (not VERIFIED!)
+        obl_unres = ProofObligation(
+            obligation_id="obl_hard_open", parent_composition_digest=comp_ok.digest,
+            property_name="open_nonlinear_stability",
+            frozen_statement="theorem hard_open : True := by sorry",
+            model_definition_digest=comp_ok.digest, assumptions_digest=sha256_hex("open"),
+        )
+        cert_unres, _ = await cluster.dispatch_auxiliary_formal_obligation(
+            obl_unres, obl_unres.frozen_statement, "chr_phys_parent", phys_base.contract_id,
+            phys_base.artifact_hash, grant.lease_id, grant.fencing_token,
+        )
+        assert cert_unres.disposition == ProofDisposition.UNRESOLVED
+
+        # Valid formal proof paired with empirically FALSIFIED_PATH prediction stays distinct in DAG!
+        link = PredictionEvaluationLink(
+            link_id=new_id("plink"), certificate_id=cert_ok.certificate_id,
+            empirical_claim_id=phys_base.claim_id,
+            prediction_summary="Linearized Mohr-Coulomb over-predicts yield at 390K",
+            protocol_id="proto_triaxial_v1", formal_disposition=ProofDisposition.VERIFIED,
+            empirical_status=EpistemicStatus.FALSIFIED_PATH.value, model_mismatch_detected=True,
+        )
+        cluster.dag.store_prediction_link(link)
+        links = cluster.dag.list_prediction_links()
+        assert len(links) == 1 and links[0]["formal_disposition"] == "VERIFIED" and links[0]["model_mismatch_detected"] is True
+
+    asyncio.run(_run_formal())
+
+
+def test_revision_vertical_specific_harness_installer_and_strict_startup(tmp_path: Path):
+    """Verify easy vertical-adapter-specific harness install script & --production-strict fail-closed startup."""
+    # 1. Vertical-specific installer dry-run + chaos self-check for ML and Formal verticals
+    for v_alias, expected_vert in (("ml", "ML_AI_SYSTEMS"), ("formal", "FORMAL_MATH_PROOFS"), ("bio", "COMP_BIO_WETLAB")):
+        manifest_file = tmp_path / f"{v_alias}_manifest.json"
+        p = subprocess.run(
+            [
+                "bash", str(ROOT / "scripts" / "install_harness.sh"),
+                "--vertical", v_alias,
+                "--trust-tier", "UNTRUSTED_WORKER",
+                "--manifest-out", str(manifest_file),
+                "--dry-run", "--check",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        out = json.loads(p.stdout)
+        assert out["pip_extras"] == v_alias
+        assert out["chaos_canaries_passed"] is True
+        assert out["capability_manifest"]["verticals"] == [expected_vert]
+        assert manifest_file.exists()
+
+    # 2. --production-strict fails closed when remote preflight / cluster URL / credentials are omitted
+    p_strict = subprocess.run(
+        [str(ROOT / "scripts" / "run_harness.sh"), "--production-strict", "--host", "0.0.0.0"],
+        capture_output=True, text=True,
+    )
+    assert p_strict.returncode == 2
+    assert "PRODUCTION_STRICT_ERROR" in p_strict.stderr

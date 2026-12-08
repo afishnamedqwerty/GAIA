@@ -40,6 +40,28 @@ class EvidenceMode(str, Enum):
     MEASURED_REAL = "MEASURED_REAL"
 
 
+class EvidenceClass(str, Enum):
+    """Explicit evidence scope distinguishing fixtures, synthetic benchmarks, simulations, external data, and formal proofs."""
+    FIXTURE = "FIXTURE"
+    MEASURED_SYNTHETIC_BENCHMARK = "MEASURED_SYNTHETIC_BENCHMARK"
+    MODEL_SIMULATION = "MODEL_SIMULATION"
+    MEASURED_EXTERNAL = "MEASURED_EXTERNAL"
+    FORMAL_CERTIFICATE = "FORMAL_CERTIFICATE"
+
+
+class TopicAdmissionState(str, Enum):
+    APPROVED = "APPROVED"
+    WAITING_FOR_CLASSIFICATION = "WAITING_FOR_CLASSIFICATION"
+    REJECTED = "REJECTED"
+
+
+class PlacementStatus(str, Enum):
+    LEASED = "LEASED"
+    WAITING_FOR_CAPABILITY = "WAITING_FOR_CAPABILITY"
+    WAITING_FOR_CAPACITY = "WAITING_FOR_CAPACITY"
+    OPERATIONAL_BLOCKED = "OPERATIONAL_BLOCKED"
+
+
 class DomainVertical(str, Enum):
     ML_AI_SYSTEMS = "ML_AI_SYSTEMS"
     PHYSICS_MATERIALS_CHEM = "PHYSICS_MATERIALS_CHEM"
@@ -70,6 +92,9 @@ class EdgeKind(str, Enum):
     INVALIDATED_BY = "INVALIDATED_BY"
     REFINES = "REFINES"
     COMPOSED_FROM = "COMPOSED_FROM"
+    PROVED_UNDER = "PROVED_UNDER"
+    MODELS = "MODELS"
+    TESTS_PREDICTION = "TESTS_PREDICTION"
     ANALOGOUS_TO = "ANALOGOUS_TO"
 
 
@@ -112,6 +137,14 @@ class SignatureVerificationError(InvariantViolationError):
 
 class FixturePromotionBlockedError(InvariantViolationError):
     """Raised when a SIMULATION_FIXTURE attempts canonical VERIFIED_CLAIM promotion."""
+
+
+class CrossVerticalOwnershipError(InvariantViolationError):
+    """Raised when an orchestrator attempts to own or synthesize work outside its authorized vertical."""
+
+
+class CapabilityMismatchError(InvariantViolationError):
+    """Raised when a stage job cannot be matched to an approved capability profile."""
 
 
 class LeaseError(RuntimeError):
@@ -344,6 +377,122 @@ class TopicCluster:
     priority_potential: float = 0.0
     saturation_score: float = 0.0
     updated_epoch: int = 0
+    topic_revision: int = 1
+    admission_state: TopicAdmissionState = TopicAdmissionState.APPROVED
+
+
+@dataclass
+class TopicRevision:
+    """Immutable versioned topic taxonomy record separating scientific taxonomy from execution authority."""
+    topic_id: str
+    revision: int
+    research_vertical: DomainVertical
+    admission_state: TopicAdmissionState = TopicAdmissionState.APPROVED
+    descriptive_tags: tuple[str, ...] = ()
+    source_span_ids: tuple[str, ...] = ()
+    classification_provenance: str = "registry_approved"
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class ResearchProgram:
+    """Separates topic stewardship from per-program compute budgets and admission access."""
+    program_id: str
+    tenant_id: str
+    name: str
+    authorized_verticals: tuple[DomainVertical, ...]
+    authorized_topics: tuple[str, ...] = ()
+    budget_ncu_cap: float = 1000.0
+    policy_revision: int = 1
+    active: bool = True
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class CapabilityProfile:
+    """Controller-enrolled execution capability manifest (heartbeats report availability only, never entitlements)."""
+    harness_id: str
+    profile_id: str
+    profile_version: int
+    vertical: DomainVertical
+    trust_tier: str  # UNTRUSTED_WORKER | SEALED_VERIFIER
+    endpoint_url: str
+    adapter_version: str = "1.0.0"
+    supported_stages: tuple[str, ...] = ("SUBSET", "FULL_SET", "ABLATION")
+    evidence_modes: tuple[str, ...] = ("MEASURED_REAL",)
+    evidence_classes: tuple[str, ...] = ("MEASURED_SYNTHETIC_BENCHMARK",)
+    hardware_class: str = "cpu-standard"
+    accelerator_class: str = "none"
+    isolation_class: str = "python-isolated-subprocess"
+    memory_mib: int = 4096
+    cpu_cores: int = 4
+    max_concurrency: int = 4
+    data_policy_id: str = "public-benchmark-v1"
+    approved: bool = True
+    revoked: bool = False
+    public_key_hex: str = ""
+    signer_key_id: str = ""
+    key_version: int = 1
+    key_history: dict[int, str] = field(default_factory=dict)  # key_version -> public_key_hex
+    runtime_image_digest: str = "sha256:gaia-harness-runtime-v1"
+    last_heartbeat: float = field(default_factory=time.time)
+    ttl_s: float = 120.0
+    ready: bool = True
+
+
+@dataclass
+class CapabilityRequirement:
+    """Hard capability specification derived from an EvaluationContract for a StageJob."""
+    vertical: DomainVertical
+    trust_tier: str  # UNTRUSTED_WORKER | SEALED_VERIFIER
+    stage: str
+    profile_id: str = ""
+    min_profile_version: int = 1
+    required_adapter_version: str = ""
+    required_hardware_class: str = ""
+    required_accelerator_class: str = ""
+    required_isolation_class: str = ""
+    min_memory_mib: int = 0
+    min_cpu_cores: int = 0
+    required_data_policy_id: str = ""
+    require_measured: bool = True
+    allowed_evidence_modes: tuple[str, ...] = ()
+    is_auxiliary: bool = False
+    auxiliary_operation: str = ""
+
+
+@dataclass
+class PlacementDecision:
+    status: PlacementStatus
+    requirement_digest: str
+    harness_id: str | None = None
+    endpoint_url: str | None = None
+    profile_id: str | None = None
+    profile_version: int | None = None
+    reservation_id: str | None = None
+    attempt_id: str | None = None
+    public_key_hex: str | None = None
+    signer_key_id: str | None = None
+    key_version: int = 1
+    missing_categories: tuple[str, ...] = ()
+    reason: str = ""
+
+
+@dataclass
+class BranchCheckpoint:
+    """Durable stage-level checkpoint enabling crash/restart recovery without re-running completed stages."""
+    branch_id: str
+    charter_id: str
+    topic_id: str
+    topic_revision: int
+    vertical: DomainVertical
+    stage_state: str  # SCOUT_COMPLETED | FINISHER_COMPLETED | VERIFIER_PENDING | COMMITTED | FAILED
+    charter_payload: dict[str, Any] = field(default_factory=dict)
+    scout_checkpoint: dict[str, Any] | None = None
+    finisher_bundle: dict[str, Any] | None = None
+    holdout_reservation_id: str | None = None
+    committed_claim_id: str | None = None
+    updated_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -392,6 +541,8 @@ class EvaluationContract:
     )
     contract_status: str = "ACTIVE"  # ACTIVE | ORACLE_EXHAUSTED | DEPRECATED
     created_epoch: int = 0
+    required_capability_id: str = ""
+    auxiliary_operations: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass
@@ -493,6 +644,7 @@ class ClaimRecord:
     verifier_signature: str | None = None
     reproduction_divergence: float | None = None
     evidence_mode: EvidenceMode = EvidenceMode.SIMULATION_FIXTURE
+    evidence_class: EvidenceClass = EvidenceClass.FIXTURE
     provenance: dict[str, Any] = field(default_factory=dict)
 
 
@@ -511,6 +663,7 @@ class ExperimentRunRecord:
     compute_cost_usd: float
     executed_epoch: int
     evidence_mode: EvidenceMode = EvidenceMode.SIMULATION_FIXTURE
+    evidence_class: EvidenceClass = EvidenceClass.FIXTURE
     provenance: dict[str, Any] = field(default_factory=dict)
 
 

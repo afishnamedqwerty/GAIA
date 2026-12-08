@@ -30,6 +30,8 @@ AGENTS_PER_ORCH="1"
 DIRECTION=""
 DISCARD_FAILED="0"
 REAL_ML_EXECUTOR="${GAIA_REAL_ML_EXECUTOR:-0}"
+REAL_FORMAL_EXECUTOR="${GAIA_REAL_FORMAL_EXECUTOR:-0}"
+PRODUCTION_STRICT="${GAIA_PRODUCTION_STRICT:-0}"
 ALLOW_FIXTURE_MODE="${GAIA_ALLOW_FIXTURE_MODE:-0}"
 DRAIN_BRANCHES="1"
 STEER_DIRECTIVES=()
@@ -58,6 +60,8 @@ Options:
   --agent-mode dynamic|fixed    Dynamic compute-budgeted or hardcoded ScientistTwo agent count (default: dynamic)
   --agents-per-orch N           Fixed or max parallel ScientistTwo agents per orchestrator (default: 1)
   --real-ml-executor            Enable real isolated python3 -I ML benchmark executor (MEASURED_REAL)
+  --real-formal-executor        Enable real Lean 4 / FormalGen proof checker (FORMAL_CERTIFICATE)
+  --production-strict           Disable embedded in-process harness fallback (require enrolled remote pools)
   --allow-fixture-mode          Allow isolated FIXTURE_VERIFIED promotion for simulation runs
                                 (default: off — fixtures are blocked from canonical VERIFIED_CLAIM)
   --no-drain-branches           Do not drain durable sibling/major-pivot branch jobs during cycle
@@ -105,6 +109,10 @@ while [[ $# -gt 0 ]]; do
       AGENTS_PER_ORCH="$2"; shift 2 ;;
     --real-ml-executor)
       REAL_ML_EXECUTOR="1"; shift 1 ;;
+    --real-formal-executor)
+      REAL_FORMAL_EXECUTOR="1"; shift 1 ;;
+    --production-strict)
+      PRODUCTION_STRICT="1"; shift 1 ;;
     --allow-fixture-mode)
       ALLOW_FIXTURE_MODE="1"; shift 1 ;;
     --no-drain-branches)
@@ -162,6 +170,8 @@ export GAIA_ARG_AGENTS_PER_ORCH="${AGENTS_PER_ORCH}"
 export GAIA_ARG_DIRECTION="${DIRECTION}"
 export GAIA_ARG_DISCARD_FAILED="${DISCARD_FAILED}"
 export GAIA_ARG_REAL_ML_EXECUTOR="${REAL_ML_EXECUTOR}"
+export GAIA_ARG_REAL_FORMAL_EXECUTOR="${REAL_FORMAL_EXECUTOR}"
+export GAIA_ARG_PRODUCTION_STRICT="${PRODUCTION_STRICT}"
 export GAIA_ARG_ALLOW_FIXTURE_MODE="${ALLOW_FIXTURE_MODE}"
 export GAIA_ARG_DRAIN_BRANCHES="${DRAIN_BRANCHES}"
 export GAIA_ARG_STEER_NL="${STEER_NL}"
@@ -194,6 +204,8 @@ agents_per_orch = int(os.environ["GAIA_ARG_AGENTS_PER_ORCH"])
 direction = os.environ["GAIA_ARG_DIRECTION"]
 discard_failed = os.environ["GAIA_ARG_DISCARD_FAILED"] == "1"
 real_ml_executor = os.environ["GAIA_ARG_REAL_ML_EXECUTOR"] == "1"
+real_formal_executor = os.environ["GAIA_ARG_REAL_FORMAL_EXECUTOR"] == "1"
+production_strict = os.environ["GAIA_ARG_PRODUCTION_STRICT"] == "1"
 allow_fixture_mode = os.environ["GAIA_ARG_ALLOW_FIXTURE_MODE"] == "1"
 drain_branches = os.environ["GAIA_ARG_DRAIN_BRANCHES"] == "1"
 steer_list = [s.strip() for s in os.environ["GAIA_ARG_STEER_NL"].splitlines() if s.strip()]
@@ -210,6 +222,8 @@ async def main() -> None:
         ingest_falsified=not discard_failed,
         allow_fixture_promotion=allow_fixture_mode,
         enable_real_ml_executor=real_ml_executor,
+        enable_real_formal_executor=real_formal_executor,
+        production_strict=production_strict,
         auth_token=auth_token,
     )
 

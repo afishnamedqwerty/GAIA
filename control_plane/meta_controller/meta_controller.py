@@ -10,7 +10,19 @@ from typing import Any, Callable
 
 import numpy as np
 
-from GAIA_engine.models import DomainVertical, TopicCluster, new_id
+from GAIA_engine.models import (
+    CapabilityProfile,
+    CapabilityRequirement,
+    CrossVerticalOwnershipError,
+    DomainVertical,
+    PlacementDecision,
+    PlacementStatus,
+    TopicAdmissionState,
+    TopicCluster,
+    canonical_json_bytes,
+    new_id,
+    sha256_hex,
+)
 from GAIA_engine.UIE.layer0_store import Layer0Lakehouse
 from GAIA_engine.world_DAG.epistemic_dag import EpistemicDAG
 from GAIA_engine.world_DAG.lease_manager import LeaseManager
@@ -104,6 +116,7 @@ class GlobalMetaController:
         self.topic_ownership: dict[str, tuple[str, int]] = {}
         self.vertical_cost_velocity: dict[DomainVertical, float] = {v: 1.0 for v in DomainVertical}
         self.connected_harnesses: dict[str, dict[str, Any]] = {}
+        self.enrolled_profiles: dict[str, CapabilityProfile] = {}  # key = f"{harness_id}:{profile_id}"
         self._init_cp_db()
 
     def _cp_connect(self) -> sqlite3.Connection:
@@ -256,9 +269,31 @@ class GlobalMetaController:
             oid = orchestrator_id or new_id(f"co_{vertical.value[:4].lower()}")
             assigned: set[str] = set()
             touched_old: set[str] = set()
+            existing_map = {t.topic_id: t for t in self.dag.list_topic_clusters()}
             for tid in (topics or []):
-                existing_topics = {t.topic_id for t in self.dag.list_topic_clusters()}
-                if tid not in existing_topics:
+                existing_tc = existing_map.get(tid)
+                rev = self.dag.get_latest_topic_revision(tid)
+                if existing_tc is not None:
+                    if existing_tc.vertical != vertical:
+                        raise CrossVerticalOwnershipError(
+                            f"CROSS_VERTICAL_OWNERSHIP_VIOLATION: Topic '{tid}' belongs to "
+                            f"{existing_tc.vertical.value}, cannot be owned by {vertical.value} orchestrator."
+                        )
+                    if existing_tc.admission_state != TopicAdmissionState.APPROVED:
+                        raise CrossVerticalOwnershipError(
+                            f"TOPIC_NOT_APPROVED: Topic '{tid}' is in admission_state={existing_tc.admission_state.value}."
+                        )
+                elif rev is not None:
+                    if rev.research_vertical != vertical:
+                        raise CrossVerticalOwnershipError(
+                            f"CROSS_VERTICAL_OWNERSHIP_VIOLATION: TopicRevision '{tid}' belongs to "
+                            f"{rev.research_vertical.value}, cannot be owned by {vertical.value} orchestrator."
+                        )
+                    if rev.admission_state != TopicAdmissionState.APPROVED:
+                        raise CrossVerticalOwnershipError(
+                            f"TOPIC_NOT_APPROVED: TopicRevision '{tid}' is in admission_state={rev.admission_state.value}."
+                        )
+                else:
                     self.dag.upsert_topic_cluster(TopicCluster(topic_id=tid, vertical=vertical))
                 prev = self.topic_ownership.get(tid)
                 if prev and prev[0] in self.orchestrators and prev[0] != oid:
@@ -316,6 +351,8 @@ class GlobalMetaController:
         assigned_map: dict[str, str] = {}
         with self._lock:
             for tc in self.dag.list_topic_clusters():
+                if tc.admission_state != TopicAdmissionState.APPROVED:
+                    continue
                 if tc.topic_id in self.topic_ownership and self.topic_ownership[tc.topic_id][0] in self.orchestrators:
                     continue
                 # Find least-loaded CO in same vertical
@@ -552,6 +589,86 @@ class GlobalMetaController:
                 "normalized_cut": plan.normalized_cut,
             }
 
+    def enroll_capability_profile(self, profile: CapabilityProfile) -> CapabilityProfile:
+        """Controller-authoritative capability enrollment (entitlements, trust tier, and approved signer keys)."""
+        with self._lock:
+            if profile.public_key_hex and profile.key_version not in profile.key_history:
+                profile.key_history[profile.key_version] = profile.public_key_hex
+            pkey = f"{profile.harness_id}:{profile.profile_id}"
+            self.enrolled_profiles[pkey] = profile
+            # Keep summary view synced in connected_harnesses
+            h = self.connected_harnesses.get(profile.harness_id)
+            verts = sorted(set((h.get("verticals", []) if h else []) + [profile.vertical.value]))
+            ev_modes = dict(h.get("evidence_modes", {}) if h else {})
+            ev_modes[profile.vertical.value] = "MEASURED_REAL" if "MEASURED_REAL" in profile.evidence_modes else (profile.evidence_modes[0] if profile.evidence_modes else "SIMULATION_FIXTURE")
+            self.connected_harnesses[profile.harness_id] = {
+                "harness_id": profile.harness_id,
+                "endpoint_url": profile.endpoint_url,
+                "verticals": verts,
+                "trust_tier": profile.trust_tier,
+                "public_key_hex": profile.public_key_hex,
+                "signer_key_id": profile.signer_key_id,
+                "key_version": profile.key_version,
+                "evidence_modes": ev_modes,
+                "last_heartbeat": profile.last_heartbeat,
+                "expires_at": profile.last_heartbeat + profile.ttl_s,
+                "status": "REVOKED" if profile.revoked else ("CONNECTED" if profile.approved else "PENDING_APPROVAL"),
+            }
+            return profile
+
+    def heartbeat_harness_node(self, harness_id: str, ready: bool = True, ttl_s: float | None = None) -> bool:
+        """Dynamic availability heartbeat ONLY — never confers new capabilities, trust tier, or signer keys."""
+        now = time.time()
+        with self._lock:
+            found = False
+            for prof in self.enrolled_profiles.values():
+                if prof.harness_id == harness_id and not prof.revoked:
+                    prof.last_heartbeat = now
+                    prof.ready = ready
+                    if ttl_s is not None:
+                        prof.ttl_s = ttl_s
+                    found = True
+            if harness_id in self.connected_harnesses:
+                self.connected_harnesses[harness_id]["last_heartbeat"] = now
+                eff_ttl = ttl_s if ttl_s is not None else 90.0
+                self.connected_harnesses[harness_id]["expires_at"] = now + eff_ttl
+                found = True
+            return found
+
+    def rotate_harness_key(
+        self, harness_id: str, new_public_key_hex: str, new_signer_key_id: str = ""
+    ) -> int:
+        """Controller-authorized signer key rotation retaining historical key versions for verification."""
+        with self._lock:
+            new_ver = 0
+            for prof in self.enrolled_profiles.values():
+                if prof.harness_id == harness_id:
+                    if prof.public_key_hex and prof.key_version not in prof.key_history:
+                        prof.key_history[prof.key_version] = prof.public_key_hex
+                    prof.key_version += 1
+                    prof.public_key_hex = new_public_key_hex
+                    if new_signer_key_id:
+                        prof.signer_key_id = new_signer_key_id
+                    prof.key_history[prof.key_version] = new_public_key_hex
+                    new_ver = prof.key_version
+            if harness_id in self.connected_harnesses and new_ver > 0:
+                self.connected_harnesses[harness_id]["public_key_hex"] = new_public_key_hex
+                self.connected_harnesses[harness_id]["key_version"] = new_ver
+                if new_signer_key_id:
+                    self.connected_harnesses[harness_id]["signer_key_id"] = new_signer_key_id
+            return new_ver
+
+    def revoke_harness_identity(self, harness_id: str) -> None:
+        """Immediately revoke a harness identity across all enrolled capability profiles."""
+        with self._lock:
+            for prof in self.enrolled_profiles.values():
+                if prof.harness_id == harness_id:
+                    prof.revoked = True
+                    prof.ready = False
+            if harness_id in self.connected_harnesses:
+                self.connected_harnesses[harness_id]["status"] = "REVOKED"
+                self.connected_harnesses[harness_id]["expires_at"] = 0.0
+
     def register_harness_node(
         self,
         harness_id: str,
@@ -562,54 +679,241 @@ class GlobalMetaController:
         signer_key_id: str = "",
         evidence_modes: dict[str, str] | None = None,
         ttl_s: float = 90.0,
+        profile_id: str = "",
+        profile_version: int = 1,
+        adapter_version: str = "1.0.0",
+        hardware_class: str = "cpu-standard",
+        accelerator_class: str = "none",
+        isolation_class: str = "python-isolated-subprocess",
+        memory_mib: int = 4096,
+        cpu_cores: int = 4,
+        max_concurrency: int = 4,
+        data_policy_id: str = "public-benchmark-v1",
+        approved: bool = True,
     ) -> dict[str, Any]:
-        """Capability-indexed Executor Fleet Registry (supports heterogeneous multi-machine routing & verifier isolation)."""
+        """Register/enroll a harness node into the Capability-Indexed Fleet Registry.
+
+        Security rule: if harness_id is already enrolled, a re-registration heartbeat cannot silently
+        escalate trust_tier or replace an already-enrolled signer public key (use rotate_harness_key).
+        """
         now = time.time()
         with self._lock:
-            self.connected_harnesses[harness_id] = {
-                "harness_id": harness_id,
-                "endpoint_url": endpoint_url,
-                "verticals": sorted(set(verticals)),
-                "trust_tier": trust_tier,
-                "public_key_hex": public_key_hex,
-                "signer_key_id": signer_key_id,
-                "evidence_modes": dict(evidence_modes or {}),
-                "last_heartbeat": now,
-                "expires_at": now + ttl_s,
-                "status": "CONNECTED",
-            }
+            existing = self.connected_harnesses.get(harness_id)
+            if existing is not None:
+                if existing.get("status") == "REVOKED":
+                    raise PermissionError(f"Harness '{harness_id}' identity is REVOKED")
+                if existing.get("trust_tier") != trust_tier:
+                    raise PermissionError(
+                        f"Harness '{harness_id}' cannot escalate trust_tier from {existing.get('trust_tier')} to {trust_tier} via heartbeat"
+                    )
+                if existing.get("public_key_hex") and public_key_hex and existing.get("public_key_hex") != public_key_hex:
+                    raise PermissionError(
+                        f"Harness '{harness_id}' cannot silently replace enrolled signer key via registration; use rotate_harness_key"
+                    )
+                # Refresh heartbeat only on already-enrolled profiles
+                self.heartbeat_harness_node(harness_id, ready=True, ttl_s=ttl_s)
+                if public_key_hex and not existing.get("public_key_hex"):
+                    existing["public_key_hex"] = public_key_hex
+                    for p in self.enrolled_profiles.values():
+                        if p.harness_id == harness_id:
+                            p.public_key_hex = public_key_hex
+                            p.key_history[p.key_version] = public_key_hex
+                return self.connected_harnesses[harness_id]
+
+            stages = ("VERIFIER_SEALED", "REBASE_HEAD_TO_HEAD") if trust_tier == "SEALED_VERIFIER" else ("SUBSET", "FULL_SET", "ABLATION")
+            ev_map = dict(evidence_modes or {})
+            for v_str in sorted(set(verticals)):
+                ev_m = ev_map.get(v_str, "SIMULATION_FIXTURE")
+                prof_id = profile_id or f"default-{v_str.lower()}"
+                prof = CapabilityProfile(
+                    harness_id=harness_id,
+                    profile_id=prof_id,
+                    profile_version=profile_version,
+                    vertical=DomainVertical(v_str),
+                    trust_tier=trust_tier,
+                    endpoint_url=endpoint_url,
+                    adapter_version=adapter_version,
+                    supported_stages=stages,
+                    evidence_modes=(ev_m,),
+                    hardware_class=hardware_class,
+                    accelerator_class=accelerator_class,
+                    isolation_class=isolation_class,
+                    memory_mib=memory_mib,
+                    cpu_cores=cpu_cores,
+                    max_concurrency=max_concurrency,
+                    data_policy_id=data_policy_id,
+                    approved=approved,
+                    public_key_hex=public_key_hex,
+                    signer_key_id=signer_key_id,
+                    key_version=1,
+                    key_history={1: public_key_hex} if public_key_hex else {},
+                    last_heartbeat=now,
+                    ttl_s=ttl_s,
+                    ready=True,
+                )
+                self.enroll_capability_profile(prof)
             return self.connected_harnesses[harness_id]
+
+    def place_stage_job(
+        self,
+        req: CapabilityRequirement,
+        attempt_id: str | None = None,
+        reserve_capacity: bool = True,
+        ttl_s: float = 300.0,
+    ) -> PlacementDecision:
+        """Hard-filter capability placement with transactional capacity reservation (audit_revision.md §2.3 & §3.3)."""
+        now = time.time()
+        att_id = attempt_id or new_id("att")
+        req_digest = sha256_hex(
+            canonical_json_bytes(
+                {
+                    "vertical": req.vertical.value,
+                    "trust_tier": req.trust_tier,
+                    "stage": req.stage,
+                    "profile_id": req.profile_id,
+                    "min_profile_version": req.min_profile_version,
+                    "adapter_version": req.required_adapter_version,
+                    "hardware_class": req.required_hardware_class,
+                    "accelerator_class": req.required_accelerator_class,
+                    "isolation_class": req.required_isolation_class,
+                    "min_memory_mib": req.min_memory_mib,
+                    "min_cpu_cores": req.min_cpu_cores,
+                    "data_policy_id": req.required_data_policy_id,
+                    "require_measured": req.require_measured,
+                }
+            )
+        )
+        with self._lock:
+            eligible: list[CapabilityProfile] = []
+            missing: set[str] = set()
+            for prof in self.enrolled_profiles.values():
+                if prof.revoked or not prof.approved:
+                    missing.add("approval_or_identity")
+                    continue
+                if not prof.ready or (prof.last_heartbeat + prof.ttl_s) <= now:
+                    missing.add("fresh_heartbeat_or_ready")
+                    continue
+                if prof.vertical != req.vertical:
+                    missing.add("vertical")
+                    continue
+                if prof.trust_tier != req.trust_tier:
+                    missing.add("trust_tier")
+                    continue
+                if req.stage and req.stage not in prof.supported_stages:
+                    missing.add("stage")
+                    continue
+                if req.profile_id and (prof.profile_id != req.profile_id or prof.profile_version < req.min_profile_version):
+                    missing.add("profile_id_or_version")
+                    continue
+                if req.required_adapter_version and prof.adapter_version != req.required_adapter_version:
+                    missing.add("adapter_version")
+                    continue
+                if req.required_hardware_class and prof.hardware_class != req.required_hardware_class:
+                    missing.add("hardware_class")
+                    continue
+                if req.required_accelerator_class and prof.accelerator_class != req.required_accelerator_class:
+                    missing.add("accelerator_class")
+                    continue
+                if req.required_isolation_class and prof.isolation_class != req.required_isolation_class:
+                    missing.add("isolation_class")
+                    continue
+                if req.min_memory_mib > 0 and prof.memory_mib < req.min_memory_mib:
+                    missing.add("memory_mib")
+                    continue
+                if req.min_cpu_cores > 0 and prof.cpu_cores < req.min_cpu_cores:
+                    missing.add("cpu_cores")
+                    continue
+                if req.required_data_policy_id and prof.data_policy_id != req.required_data_policy_id:
+                    missing.add("data_policy_id")
+                    continue
+                if req.require_measured and "MEASURED_REAL" not in prof.evidence_modes:
+                    missing.add("measured_evidence_mode")
+                    continue
+                if req.allowed_evidence_modes and not (set(prof.evidence_modes) & set(req.allowed_evidence_modes)):
+                    missing.add("allowed_evidence_modes")
+                    continue
+                eligible.append(prof)
+
+            if not eligible:
+                return PlacementDecision(
+                    status=PlacementStatus.WAITING_FOR_CAPABILITY,
+                    requirement_digest=req_digest,
+                    attempt_id=att_id,
+                    missing_categories=tuple(sorted(missing)) or ("no_enrolled_profiles",),
+                    reason=f"No approved ready harness matches capability requirement for {req.vertical.value}/{req.trust_tier}/{req.stage}",
+                )
+
+            # Deterministic fair ranking: measured first, higher profile version, fresher heartbeat, harness_id tie-break
+            eligible.sort(
+                key=lambda p: (
+                    1 if "MEASURED_REAL" in p.evidence_modes else 0,
+                    p.profile_version,
+                    p.last_heartbeat,
+                    p.harness_id,
+                ),
+                reverse=True,
+            )
+
+            for prof in eligible:
+                res_id = None
+                if reserve_capacity:
+                    res_id = self.dag.reserve_capacity_slot(
+                        harness_id=prof.harness_id,
+                        profile_id=prof.profile_id,
+                        attempt_id=att_id,
+                        stage=req.stage,
+                        max_concurrency=prof.max_concurrency,
+                        ttl_s=ttl_s,
+                    )
+                    if res_id is None:
+                        continue
+                return PlacementDecision(
+                    status=PlacementStatus.LEASED,
+                    requirement_digest=req_digest,
+                    harness_id=prof.harness_id,
+                    endpoint_url=prof.endpoint_url,
+                    profile_id=prof.profile_id,
+                    profile_version=prof.profile_version,
+                    reservation_id=res_id,
+                    attempt_id=att_id,
+                    public_key_hex=prof.public_key_hex,
+                    signer_key_id=prof.signer_key_id,
+                    key_version=prof.key_version,
+                    reason="MATCHED_APPROVED_CAPABILITY",
+                )
+
+            return PlacementDecision(
+                status=PlacementStatus.WAITING_FOR_CAPACITY,
+                requirement_digest=req_digest,
+                attempt_id=att_id,
+                profile_id=eligible[0].profile_id,
+                profile_version=eligible[0].profile_version,
+                reason=f"All {len(eligible)} matching approved profile(s) at max_concurrency",
+            )
 
     def select_harness_for_job(
         self,
         vertical: str,
         trust_tier: str = "UNTRUSTED_WORKER",
         require_measured: bool = False,
+        stage: str = "",
+        profile_id: str = "",
     ) -> dict[str, Any] | None:
-        """Select a live, non-expired enrolled harness matching (vertical, trust_tier[, MEASURED_REAL])."""
-        now = time.time()
-        with self._lock:
-            candidates = [
-                h for h in self.connected_harnesses.values()
-                if h.get("expires_at", 0.0) > now
-                and h.get("trust_tier", "UNTRUSTED_WORKER") == trust_tier
-                and vertical in h.get("verticals", [])
-                and (
-                    not require_measured
-                    or h.get("evidence_modes", {}).get(vertical) == "MEASURED_REAL"
-                )
-            ]
-            if not candidates:
-                return None
-            # Prefer MEASURED_REAL over SIMULATION_FIXTURE, then freshest heartbeat
-            candidates.sort(
-                key=lambda h: (
-                    1 if h.get("evidence_modes", {}).get(vertical) == "MEASURED_REAL" else 0,
-                    h.get("last_heartbeat", 0.0),
-                ),
-                reverse=True,
-            )
-            return candidates[0]
+        """Select a live, non-expired approved harness matching capability filters (non-reserving lookup)."""
+        eff_stage = stage or ("VERIFIER_SEALED" if trust_tier == "SEALED_VERIFIER" else "SUBSET")
+        dec = self.place_stage_job(
+            CapabilityRequirement(
+                vertical=DomainVertical(vertical),
+                trust_tier=trust_tier,
+                stage=eff_stage,
+                profile_id=profile_id,
+                require_measured=require_measured,
+            ),
+            reserve_capacity=False,
+        )
+        if dec.status != PlacementStatus.LEASED or not dec.harness_id:
+            return None
+        return self.connected_harnesses.get(dec.harness_id)
 
     def cluster_status(self) -> dict[str, Any]:
         with self._lock:

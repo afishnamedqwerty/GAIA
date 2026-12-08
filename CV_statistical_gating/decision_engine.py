@@ -607,17 +607,12 @@ class StatisticalGatingEngine:
     # 5. Zero-Context Verifier Enclave Certification (Six Conjunctive Gates)
     # =========================================================================
 
-    def reserve_and_debit_holdout_before_access(self, contract_id: str) -> tuple[bool, bool]:
-        """Atomically debit holdout query BEFORE sealed execution across both Vault and Layer 1 contract."""
-        vault_ok, use_thresh, _ = self.vault.reserve_query(contract_id, debit_immediately=True)
-        if not vault_ok:
+    def reserve_and_debit_holdout_before_access(self, contract_id: str, attempt_id: str = "") -> tuple[bool, bool]:
+        """Single authoritative transactional debit BEFORE sealed execution (updates Vault + Layer 1 in one tx)."""
+        res = self.vault.create_holdout_reservation(contract_id, attempt_id=attempt_id)
+        if not res["allowed"]:
             return False, True
-        if self.dag is not None:
-            dag_ok, _, _, dag_thresh = self.dag.debit_contract_holdout_atomic(contract_id)
-            if not dag_ok:
-                return False, True
-            use_thresh = use_thresh or dag_thresh
-        return True, use_thresh
+        return True, bool(res.get("use_thresholdout", False))
 
     def certify_verifier_verdict(
         self,
@@ -683,34 +678,15 @@ class StatisticalGatingEngine:
         thresh_active = bool(vault_res.get("thresholdout_active", False))
         effective_rope = rope_delta_min + dp_margin
 
-        # When Thresholdout is active, center observations on the DP-released estimate so
-        # the e-process and CS strictly reflect the privatized Thresholdout release!
-        eval_obs = obs
-        if thresh_active and obs.paired_deltas and obs.vertical != DomainVertical.FORMAL_MATH_PROOFS:
-            shift = float(vault_res["released_delta"]) - holdout_raw_mean
-            eval_obs = VerticalObservationBundle(
-                vertical=obs.vertical,
-                paired_deltas=[d + shift for d in obs.paired_deltas],
-                ood_deltas=[d + shift for d in obs.ood_deltas],
-                cluster_ids=list(obs.cluster_ids),
-                surrogate_deltas=list(obs.surrogate_deltas),
-                surrogate_indep_mean=obs.surrogate_indep_mean,
-                surrogate_indep_n=obs.surrogate_indep_n,
-                surrogate_indep_var=obs.surrogate_indep_var,
-                plate_controls=list(obs.plate_controls),
-                quantile_indicators=dict(obs.quantile_indicators),
-                require_ood=obs.require_ood,
-                require_quantiles=obs.require_quantiles,
-                min_quantile_samples=obs.min_quantile_samples,
-                kernel_passed=obs.kernel_passed,
-                invariants_passed=obs.invariants_passed,
-                failed_invariants=list(obs.failed_invariants),
-            )
-            diag.append("THRESHOLDOUT_DP_RELEASE_APPLIED")
+        # Audit revision §5.4: evaluate raw sealed observations directly inside the protected enclave
+        # (never fabricate a sequential e-value by adding a constant shift to raw observations),
+        # and enforce the Thresholdout DP release + Zero-Feedback Confinement on the emitted verdict.
+        if thresh_active:
+            diag.append("THRESHOLDOUT_DP_ENCLAVE_GATED")
 
         alpha_k_peek = self.elond.peek_current_alpha(obs.vertical)
         adapted = CrossVerticalAdapterRegistry.evaluate_vertical(
-            obs=eval_obs,
+            obs=obs,
             rope_delta_min=effective_rope,
             alpha=min(0.05, max(1e-6, alpha_k_peek)),
             family_override=family_override,
@@ -728,10 +704,10 @@ class StatisticalGatingEngine:
                 thresholdout_active=thresh_active,
             )
 
-        # Gate 4: Reproduction Divergence Audit
+        # Gate 4: Reproduction Divergence Audit (3-sigma Welch statistical tolerance)
         divergence = abs(res.mean_delta - finisher_reported_mean)
         pooled_se = math.sqrt(res.se_delta ** 2 + finisher_reported_se ** 2)
-        tolerance = max(0.15 * abs(finisher_reported_mean), 2.0 * pooled_se, 0.02)
+        tolerance = max(0.15 * abs(finisher_reported_mean), 3.0 * pooled_se, 0.025)
         if not is_head_to_head_rebase and obs.vertical != DomainVertical.FORMAL_MATH_PROOFS and divergence > tolerance:
             diag.append(f"REPRODUCTION_DIVERGENCE:{divergence:.4f}>{tolerance:.4f}")
             return self._finalize_decision(

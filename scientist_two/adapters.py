@@ -9,6 +9,7 @@ from GAIA_engine.models import (
     ClaimRecord,
     DomainVertical,
     EpistemicStatus,
+    EvidenceClass,
     EvidenceMode,
     new_id,
     sha256_hex,
@@ -498,6 +499,15 @@ class Subsys1DAGCommitAdapter:
             verifier_signature=attestation.ed25519_signature,
             reproduction_divergence=attestation.reproduction_divergence,
             evidence_mode=ev_mode,
+            evidence_class=(
+                EvidenceClass.FORMAL_CERTIFICATE
+                if bundle.vertical == "FORMAL_MATH_PROOFS" and ev_mode == EvidenceMode.MEASURED_REAL
+                else (
+                    EvidenceClass.MEASURED_SYNTHETIC_BENCHMARK
+                    if ev_mode == EvidenceMode.MEASURED_REAL
+                    else EvidenceClass.FIXTURE
+                )
+            ),
             provenance={
                 "bundle_digest": bundle.bundle_digest,
                 "lockfile_hash": bundle.lockfile_hash,
@@ -506,6 +516,7 @@ class Subsys1DAGCommitAdapter:
             },
         )
 
+        v_lease_id = bundle.verifier_lease_id or bundle.lease_id
         v_key = bundle.verifier_lease_key or bundle.lease_key
         v_token = bundle.verifier_fencing_token or bundle.fencing_token
 
@@ -535,6 +546,8 @@ class Subsys1DAGCommitAdapter:
                 allow_fixture_promotion=self.allow_fixture_promotion,
                 projection_payload=projection_payload,
                 skip_holdout_increment=True,  # Already atomically debited before sealed execution!
+                lease_id=v_lease_id,
+                expected_bundle_digest=bundle.bundle_digest,
             )
             # Idempotent Transactional Outbox Projection: projects ONLY confirmed VERIFIED/FIXTURE_VERIFIED (never REBASING!)
             self.dag.project_pending_outbox(self.layer0, project_fixtures=self.allow_fixture_promotion)

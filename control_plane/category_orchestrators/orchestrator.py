@@ -13,6 +13,7 @@ from GAIA_engine.models import (
     DomainVertical,
     EpistemicStatus,
     EvaluationContract,
+    TopicAdmissionState,
     compute_footprint_overlap,
     cosine_similarity,
     deterministic_embed,
@@ -167,6 +168,7 @@ class CategoryOrchestrator:
         self.verifier_backpressure_contracts: set[str] = set()
         self.allow_fixture_baselines: bool = False
         self.directive_revision: int = 0
+        self.last_admission_rejection: dict[str, Any] | None = None
 
     def target_agent_slots(self, control_epoch: int = 0) -> tuple[int, int]:
         """Compute (scout_slots, finisher_slots) under fixed or dynamic compute-budget mode.
@@ -266,12 +268,30 @@ class CategoryOrchestrator:
             verified = verified + self.dag.list_claims(topic_id=topic_id, status=EpistemicStatus.FIXTURE_VERIFIED)
         return verified
 
+    def _validate_topic_admission(self, topic_id: str) -> tuple[bool, int, str]:
+        """Admission Rule 1: Verify topic exists, is APPROVED, non-muted, and matches orchestrator vertical."""
+        tclusters = {t.topic_id: t for t in self.dag.list_topic_clusters()}
+        tc = tclusters.get(topic_id)
+        rev = self.dag.get_latest_topic_revision(topic_id)
+        if tc is None and rev is None:
+            return False, 1, "TOPIC_UNREGISTERED"
+        adm_state = rev.admission_state if rev is not None else tc.admission_state  # type: ignore[union-attr]
+        reg_vert = rev.research_vertical if rev is not None else tc.vertical  # type: ignore[union-attr]
+        t_rev = rev.revision if rev is not None else tc.topic_revision  # type: ignore[union-attr]
+        if adm_state != TopicAdmissionState.APPROVED:
+            return False, t_rev, adm_state.value
+        if reg_vert != self.vertical:
+            return False, t_rev, f"TOPIC_VERTICAL_MISMATCH:{reg_vert.value}!={self.vertical.value}"
+        if tc is not None and tc.human_mute_mask == 0:
+            return False, t_rev, "TOPIC_HARD_MUTED"
+        return True, t_rev, "APPROVED"
+
     def select_next_frontier_target(self) -> tuple[str, ClaimRecord, EvaluationContract] | None:
-        """Select highest-Phi non-frozen, NON-MUTED owned topic and its active baseline."""
+        """Select highest-Phi APPROVED, non-frozen, NON-MUTED owned topic with matching vertical baseline & contract."""
         with self._lock:
             eligible_topics = [
                 t for t in self.owned_topics
-                if t not in self.frozen_topics and not self._is_topic_muted(t)
+                if t not in self.frozen_topics and self._validate_topic_admission(t)[0]
             ]
             if not eligible_topics:
                 return None
@@ -282,8 +302,12 @@ class CategoryOrchestrator:
             )
             for tid in ranked_topics:
                 for baseline in self._eligible_baselines(tid):
+                    if baseline.vertical != self.vertical:
+                        continue
                     contract = self.dag.get_contract(baseline.contract_id)
                     if contract is None or contract.contract_status != "ACTIVE":
+                        continue
+                    if contract.vertical != self.vertical:
                         continue
                     if contract.contract_id in self.verifier_backpressure_contracts:
                         continue
@@ -300,26 +324,44 @@ class CategoryOrchestrator:
         custom_direction: str = "",
         topic_override: str | None = None,
     ) -> dict[str, Any] | None:
-        """Synthesize a pinned CharterPacket with lease + fencing token + credit reservation."""
+        """Synthesize a pinned CharterPacket enforcing Admission Rules 1-4 (no silent cross-topic fallback)."""
         with self._lock:
+            self.last_admission_rejection = None
             target = None
-            if (
-                topic_override
-                and topic_override in self.owned_topics
-                and topic_override not in self.frozen_topics
-                and not self._is_topic_muted(topic_override)
-            ):
+            if topic_override is not None:
+                # Exact-topic admission: an ineligible exact-topic request MUST NOT silently switch topics!
+                if topic_override not in self.owned_topics:
+                    self.last_admission_rejection = {"topic_id": topic_override, "reason": "TOPIC_NOT_OWNED_BY_ORCHESTRATOR"}
+                    return None
+                if topic_override in self.frozen_topics:
+                    self.last_admission_rejection = {"topic_id": topic_override, "reason": "TOPIC_FROZEN_FOR_SPLIT"}
+                    return None
+                ok_adm, _, adm_reason = self._validate_topic_admission(topic_override)
+                if not ok_adm:
+                    self.last_admission_rejection = {"topic_id": topic_override, "reason": adm_reason}
+                    return None
                 for b in self._eligible_baselines(topic_override):
+                    if b.vertical != self.vertical:
+                        continue
                     ctr = self.dag.get_contract(b.contract_id)
-                    if ctr and ctr.contract_status == "ACTIVE" and self.dag.assert_oracle_independence(b.artifact_hash, ctr.contract_id):
+                    if (
+                        ctr
+                        and ctr.contract_status == "ACTIVE"
+                        and ctr.vertical == self.vertical
+                        and self.dag.assert_oracle_independence(b.artifact_hash, ctr.contract_id)
+                    ):
                         target = (topic_override, b, ctr)
                         break
-            if target is None:
+                if target is None:
+                    self.last_admission_rejection = {"topic_id": topic_override, "reason": "NO_ELIGIBLE_VERIFIED_BASELINE_OR_CONTRACT"}
+                    return None
+            else:
                 target = self.select_next_frontier_target()
             if target is None:
                 return None
 
             topic_id, baseline, contract = target
+            _, topic_rev, _ = self._validate_topic_admission(topic_id)
             charter_id = new_id("chr")
 
             # Holdout-capacity hard admission throttle at 85% budget
@@ -397,7 +439,9 @@ class CategoryOrchestrator:
             return {
                 "charter_id": charter_id,
                 "topic_id": topic_id,
+                "topic_revision": topic_rev,
                 "vertical": self.vertical.value,
+                "required_capability_id": contract.required_capability_id,
                 "dag_epoch_read": self.dag.current_epoch(),
                 "lease_id": grant.lease_id,
                 "lease_key": grant.lease_key,

@@ -4,12 +4,39 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gaia-execution-harness"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone Cross-Vertical Execution Harness & DSSE Cryptographic Attestation Plane (GAIA Subsystem 5)"
 requires-python = ">=3.10"
 dependencies = [
     "aiohttp>=3.8",
     "cryptography>=41.0",
+    "numpy>=1.24",
+]
+
+# Vertical-adapter-specific optional dependency groups for lightweight per-machine installs:
+#   pip install ./CV_execution_harness[ml]
+#   pip install ./CV_execution_harness[physics]
+#   pip install ./CV_execution_harness[bio]
+#   pip install ./CV_execution_harness[systems]
+#   pip install ./CV_execution_harness[formal]
+#   pip install ./CV_execution_harness[all]
+[project.optional-dependencies]
+ml = [
+    "numpy>=1.24",
+]
+physics = [
+    "numpy>=1.24",
+]
+bio = [
+    "numpy>=1.24",
+]
+systems = [
+    "numpy>=1.24",
+]
+formal = [
+    "numpy>=1.24",
+]
+all = [
     "numpy>=1.24",
 ]
 

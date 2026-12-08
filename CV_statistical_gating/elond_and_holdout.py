@@ -194,6 +194,19 @@ class PartitionedELondController:
         if vertical == DomainVertical.FORMAL_MATH_PROOFS:
             return 1.0
         with self._lock:
+            if self.db_path is not None:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT next_test_index_k, verified_discoveries_r, retracted_count, frozen_multiplier "
+                        "FROM s3_fdr_vertical_ledgers WHERE vertical = ?",
+                        (vertical.value,),
+                    ).fetchone()
+                    if row is not None:
+                        st = self.streams[vertical]
+                        st.next_test_index_k = int(row["next_test_index_k"])
+                        st.verified_discoveries_r = int(row["verified_discoveries_r"])
+                        st.retracted_count = int(row["retracted_count"])
+                        st.frozen_multiplier = bool(row["frozen_multiplier"])
             return self.streams[vertical].peek_alpha_k()
 
     def test_and_commit(
@@ -203,7 +216,7 @@ class PartitionedELondController:
         is_rebase_aborted_prior: bool = False,
         record_discovery_if_passed: bool = True,
     ) -> dict[str, Any]:
-        """Atomically assign durable monotonic test index k_v, evaluate E >= 1/alpha_{v,k}, and persist."""
+        """Atomically assign durable monotonic test index k_v via ONE authoritative SQLite transaction."""
         if vertical == DomainVertical.FORMAL_MATH_PROOFS:
             passed = math.isinf(e_value) or e_value > 1e9
             return {
@@ -227,21 +240,68 @@ class PartitionedELondController:
 
         with self._lock:
             st = self.streams[vertical]
-            k = st.next_test_index_k
-            r_prev = st.verified_discoveries_r
-            alpha_k = min(
-                0.25,
-                st.vertical_weight_w * st.alpha_global * st.gamma_k(k) * (r_prev + 1),
-            )
-            req_e = 1.0 / max(1e-18, alpha_k)
-            passed = e_value >= req_e
-            st.next_test_index_k += 1
-            if passed and record_discovery_if_passed:
-                if st.frozen_multiplier:
-                    st.frozen_multiplier = False
-                else:
-                    st.verified_discoveries_r += 1
-            self._persist_stream(st)
+            if self.db_path is not None:
+                # Single serialized transactional authority: read-evaluate-increment-commit in ONE BEGIN IMMEDIATE tx!
+                with self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row = conn.execute(
+                            "SELECT * FROM s3_fdr_vertical_ledgers WHERE vertical = ?", (vertical.value,)
+                        ).fetchone()
+                        if row is not None:
+                            st.next_test_index_k = int(row["next_test_index_k"])
+                            st.verified_discoveries_r = int(row["verified_discoveries_r"])
+                            st.retracted_count = int(row["retracted_count"])
+                            st.frozen_multiplier = bool(row["frozen_multiplier"])
+                        k = st.next_test_index_k
+                        r_prev = st.verified_discoveries_r
+                        alpha_k = min(
+                            0.25,
+                            st.vertical_weight_w * st.alpha_global * st.gamma_k(k) * (r_prev + 1),
+                        )
+                        req_e = 1.0 / max(1e-18, alpha_k)
+                        passed = e_value >= req_e
+                        st.next_test_index_k = k + 1
+                        if passed and record_discovery_if_passed:
+                            if st.frozen_multiplier:
+                                st.frozen_multiplier = False
+                            else:
+                                st.verified_discoveries_r = r_prev + 1
+                        conn.execute(
+                            """
+                            UPDATE s3_fdr_vertical_ledgers
+                            SET next_test_index_k = ?, verified_discoveries_r = ?,
+                                retracted_count = ?, frozen_multiplier = ?, updated_at = ?
+                            WHERE vertical = ?
+                            """,
+                            (
+                                st.next_test_index_k,
+                                st.verified_discoveries_r,
+                                st.retracted_count,
+                                1 if st.frozen_multiplier else 0,
+                                time.time(),
+                                vertical.value,
+                            ),
+                        )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+            else:
+                k = st.next_test_index_k
+                r_prev = st.verified_discoveries_r
+                alpha_k = min(
+                    0.25,
+                    st.vertical_weight_w * st.alpha_global * st.gamma_k(k) * (r_prev + 1),
+                )
+                req_e = 1.0 / max(1e-18, alpha_k)
+                passed = e_value >= req_e
+                st.next_test_index_k += 1
+                if passed and record_discovery_if_passed:
+                    if st.frozen_multiplier:
+                        st.frozen_multiplier = False
+                    else:
+                        st.verified_discoveries_r += 1
             return {
                 "passed_fdr": passed,
                 "elond_test_index_k": k,
@@ -331,7 +391,7 @@ class HoldoutVault:
 
     def _init_and_hydrate_db(self) -> None:
         with self._lock, self._connect() as conn:
-            conn.execute(
+            conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS s3_holdout_shard_budgets (
                     shard_id TEXT PRIMARY KEY,
@@ -351,7 +411,28 @@ class HoldoutVault:
                     shard_fingerprints_json TEXT NOT NULL,
                     is_active INTEGER NOT NULL DEFAULT 1,
                     updated_at REAL NOT NULL
-                )
+                );
+                CREATE TABLE IF NOT EXISTS s3_holdout_reservations (
+                    reservation_id TEXT PRIMARY KEY,
+                    contract_id TEXT NOT NULL,
+                    shard_id TEXT NOT NULL,
+                    attempt_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'RESERVED',
+                    use_thresholdout INTEGER NOT NULL DEFAULT 0,
+                    expires_at REAL NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS s3_disclosure_events (
+                    event_id TEXT PRIMARY KEY,
+                    reservation_id TEXT,
+                    contract_id TEXT NOT NULL,
+                    shard_id TEXT NOT NULL,
+                    branch TEXT NOT NULL,
+                    released_delta REAL NOT NULL,
+                    dp_margin REAL NOT NULL,
+                    created_at REAL NOT NULL
+                );
                 """
             )
             for row in conn.execute("SELECT * FROM s3_holdout_shard_budgets").fetchall():
@@ -453,8 +534,149 @@ class HoldoutVault:
             self._persist_shard(shard, is_active=True)
             return shard
 
+    def _sync_contract_holdout_tx(self, conn: sqlite3.Connection, contract_id: str, used: int, use_thresh: bool) -> bool:
+        """Atomically mirror spend into evaluation_contracts inside the SAME SQLite transaction (no dual-store split)."""
+        has_ec = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='evaluation_contracts'"
+        ).fetchone()
+        if has_ec is None:
+            return True
+        row = conn.execute(
+            "SELECT holdout_queries_used, holdout_query_budget, contract_status FROM evaluation_contracts WHERE contract_id = ?",
+            (contract_id,),
+        ).fetchone()
+        if row is None:
+            return True
+        ec_used = int(row["holdout_queries_used"])
+        ec_budget = int(row["holdout_query_budget"])
+        if row["contract_status"] == "ORACLE_EXHAUSTED" or ec_used >= ec_budget:
+            return False
+        new_used = max(used, ec_used + 1)
+        new_status = "ORACLE_EXHAUSTED" if new_used >= ec_budget else "ACTIVE"
+        conn.execute(
+            """
+            UPDATE evaluation_contracts
+            SET holdout_queries_used = ?,
+                thresholdout_active = ?,
+                contract_status = ?
+            WHERE contract_id = ?
+            """,
+            (new_used, 1 if use_thresh else 0, new_status, contract_id),
+        )
+        return True
+
+    def create_holdout_reservation(
+        self,
+        contract_id: str,
+        attempt_id: str = "",
+        ttl_s: float = 600.0,
+    ) -> dict[str, Any]:
+        """Single authoritative transactional holdout reservation & debit path (handles last available slot cleanly)."""
+        now = time.time()
+        att = attempt_id or new_id("att")
+        with self._lock:
+            shard = self.shards.get(contract_id)
+            if shard is None:
+                shard = self.provision_shard(contract_id)
+
+            if self.db_path is not None:
+                with self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        row = conn.execute(
+                            "SELECT * FROM s3_holdout_shard_budgets WHERE contract_id = ? AND is_active = 1",
+                            (contract_id,),
+                        ).fetchone()
+                        if row is not None:
+                            shard.queries_used_m = int(row["queries_used_m"])
+                            shard.dp_triggers_used_b = int(row["dp_triggers_used_b"])
+                            shard.gamma_offset = float(row["gamma_offset"])
+                            shard.state = ShardState(row["shard_state"])
+
+                        # Last-slot invariant: queries_used_m < max_total_queries_m permits reserving the final slot!
+                        if (
+                            shard.queries_used_m >= shard.max_total_queries_m
+                            or shard.dp_triggers_used_b >= shard.max_dp_triggers_b
+                        ):
+                            shard.state = ShardState.EXHAUSTED_RETIRED
+                            conn.execute(
+                                "UPDATE s3_holdout_shard_budgets SET shard_state = ?, updated_at = ? WHERE shard_id = ?",
+                                (shard.state.value, now, shard.shard_id),
+                            )
+                            conn.execute("COMMIT")
+                            return {"allowed": False, "error": "ORACLE_EXHAUSTED", "reservation_id": None, "use_thresholdout": True}
+
+                        new_used = shard.queries_used_m + 1
+                        use_thresh = new_used > shard.exact_query_limit
+                        if not self._sync_contract_holdout_tx(conn, contract_id, new_used, use_thresh):
+                            conn.execute("ROLLBACK")
+                            return {"allowed": False, "error": "ORACLE_EXHAUSTED", "reservation_id": None, "use_thresholdout": True}
+
+                        shard.queries_used_m = new_used
+                        if new_used > shard.exact_query_limit and shard.state == ShardState.ACTIVE_EXACT:
+                            shard.state = ShardState.ACTIVE_THRESHOLDOUT
+                        if new_used >= shard.max_total_queries_m:
+                            shard.state = ShardState.EXHAUSTED_RETIRED
+                        elif new_used >= int(0.8 * shard.max_total_queries_m):
+                            shard.state = ShardState.ROTATING_PROVISIONING
+
+                        res_id = new_id("hres")
+                        conn.execute(
+                            """
+                            UPDATE s3_holdout_shard_budgets
+                            SET queries_used_m = ?, shard_state = ?, updated_at = ?
+                            WHERE shard_id = ?
+                            """,
+                            (shard.queries_used_m, shard.state.value, now, shard.shard_id),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO s3_holdout_reservations
+                            (reservation_id, contract_id, shard_id, attempt_id, status, use_thresholdout, expires_at, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?)
+                            """,
+                            (res_id, contract_id, shard.shard_id, att, 1 if use_thresh else 0, now + ttl_s, now, now),
+                        )
+                        conn.execute("COMMIT")
+                        return {
+                            "allowed": True,
+                            "reservation_id": res_id,
+                            "shard_id": shard.shard_id,
+                            "use_thresholdout": use_thresh,
+                            "shard_state": shard.state.value,
+                            "queries_used_m": shard.queries_used_m,
+                            "max_total_queries_m": shard.max_total_queries_m,
+                        }
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+
+            # In-memory fallback when db_path is None
+            if shard.queries_used_m >= shard.max_total_queries_m or shard.dp_triggers_used_b >= shard.max_dp_triggers_b:
+                shard.state = ShardState.EXHAUSTED_RETIRED
+                return {"allowed": False, "error": "ORACLE_EXHAUSTED", "reservation_id": None, "use_thresholdout": True}
+            shard.queries_used_m += 1
+            use_thresh = shard.queries_used_m > shard.exact_query_limit
+            if shard.queries_used_m >= shard.max_total_queries_m:
+                shard.state = ShardState.EXHAUSTED_RETIRED
+            elif use_thresh and shard.state == ShardState.ACTIVE_EXACT:
+                shard.state = ShardState.ACTIVE_THRESHOLDOUT
+            return {
+                "allowed": True,
+                "reservation_id": new_id("hres"),
+                "shard_id": shard.shard_id,
+                "use_thresholdout": use_thresh,
+                "shard_state": shard.state.value,
+                "queries_used_m": shard.queries_used_m,
+                "max_total_queries_m": shard.max_total_queries_m,
+            }
+
     def reserve_query(self, contract_id: str, debit_immediately: bool = False) -> tuple[bool, bool, ShardState]:
-        """Check availability and optionally debit queries_used_m atomically BEFORE sealed execution."""
+        """Check availability and optionally atomically reserve/debit queries_used_m BEFORE sealed execution."""
+        if debit_immediately:
+            res = self.create_holdout_reservation(contract_id)
+            st = ShardState(res.get("shard_state", ShardState.EXHAUSTED_RETIRED.value))
+            return bool(res["allowed"]), bool(res.get("use_thresholdout", True)), st
         with self._lock:
             shard = self.shards.get(contract_id)
             if shard is None:
@@ -467,20 +689,7 @@ class HoldoutVault:
                 shard.state = ShardState.EXHAUSTED_RETIRED
                 self._persist_shard(shard, is_active=True)
                 return False, True, shard.state
-
-            if debit_immediately:
-                shard.queries_used_m += 1
-                if shard.queries_used_m > shard.exact_query_limit and shard.state == ShardState.ACTIVE_EXACT:
-                    shard.state = ShardState.ACTIVE_THRESHOLDOUT
-                if shard.queries_used_m >= shard.max_total_queries_m:
-                    shard.state = ShardState.EXHAUSTED_RETIRED
-                elif shard.queries_used_m >= int(0.8 * shard.max_total_queries_m):
-                    shard.state = ShardState.ROTATING_PROVISIONING
-                self._persist_shard(shard, is_active=True)
-                use_thresholdout = shard.queries_used_m > shard.exact_query_limit
-            else:
-                use_thresholdout = shard.queries_used_m >= shard.exact_query_limit
-            return True, use_thresholdout, shard.state
+            return True, shard.queries_used_m >= shard.exact_query_limit, shard.state
 
     def evaluate_holdout_query(
         self,
@@ -489,8 +698,9 @@ class HoldoutVault:
         holdout_mean_delta: float,
         candidate_fingerprints: frozenset[str] = frozenset(),
         already_debited: bool = False,
+        reservation_id: str | None = None,
     ) -> dict[str, Any]:
-        """Evaluate reusable DP Thresholdout query inside enclave; persists counters durably."""
+        """Evaluate holdout query inside enclave; records append-only DisclosureEvent & transitions reservation."""
         with self._lock:
             shard = self.shards.get(contract_id)
             if shard is None:
@@ -504,20 +714,16 @@ class HoldoutVault:
                 }
 
             if not already_debited:
-                if (
-                    shard.state == ShardState.EXHAUSTED_RETIRED
-                    or shard.queries_used_m >= shard.max_total_queries_m
-                    or shard.dp_triggers_used_b >= shard.max_dp_triggers_b
-                ):
-                    shard.state = ShardState.EXHAUSTED_RETIRED
-                    self._persist_shard(shard, is_active=True)
+                res = self.create_holdout_reservation(contract_id)
+                if not res["allowed"]:
                     return {
                         "allowed": False,
                         "error": "ORACLE_EXHAUSTED",
                         "shard_state": shard.state.value,
                     }
-                shard.queries_used_m += 1
+                reservation_id = reservation_id or res.get("reservation_id")
             else:
+                # Owning reservation already debited the slot (including the last available slot!)
                 if shard.dp_triggers_used_b >= shard.max_dp_triggers_b:
                     shard.state = ShardState.EXHAUSTED_RETIRED
                     self._persist_shard(shard, is_active=True)
@@ -539,12 +745,10 @@ class HoldoutVault:
                 T = 4.0 * shard.dp_sigma
                 eta_q = float(self._rng.laplace(0.0, 4.0 * shard.dp_sigma))
                 if abs(val_mean_delta - holdout_mean_delta) <= T + shard.gamma_offset + eta_q:
-                    # Branch 1: Consistent — release public validation estimate, spend ZERO DP trigger budget
                     released_delta = val_mean_delta
                     dp_margin = 0.0
                     branch = "THRESHOLDOUT_CONSISTENT"
                 else:
-                    # Branch 2: Divergent — overfitting detected, debit b_s, add Laplace noise + tail margin
                     xi_q = float(self._rng.laplace(0.0, shard.dp_sigma))
                     released_delta = holdout_mean_delta + xi_q
                     shard.gamma_offset = float(self._rng.laplace(0.0, 2.0 * shard.dp_sigma))
@@ -561,9 +765,32 @@ class HoldoutVault:
                 shard.state = ShardState.ROTATING_PROVISIONING
 
             self._persist_shard(shard, is_active=True)
+            if self.db_path is not None:
+                now = time.time()
+                with self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        if reservation_id:
+                            conn.execute(
+                                "UPDATE s3_holdout_reservations SET status = 'CONSUMED', updated_at = ? WHERE reservation_id = ?",
+                                (now, reservation_id),
+                            )
+                        conn.execute(
+                            """
+                            INSERT INTO s3_disclosure_events
+                            (event_id, reservation_id, contract_id, shard_id, branch, released_delta, dp_margin, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (new_id("disc"), reservation_id, contract_id, shard.shard_id, branch, float(released_delta), float(dp_margin), now),
+                        )
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
             return {
                 "allowed": True,
                 "shard_id": shard.shard_id,
+                "reservation_id": reservation_id,
                 "shard_state": shard.state.value,
                 "released_delta": released_delta,
                 "dp_margin": dp_margin,
