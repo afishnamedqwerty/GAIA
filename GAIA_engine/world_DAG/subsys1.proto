@@ -1,0 +1,67 @@
+syntax = "proto3";
+package wkdag.subsys1.v1;
+
+service IngestionService {
+  rpc IngestExternalBatch(IngestBatchRequest) returns (IngestBatchResponse);
+  rpc MaterializeFrontier(MaterializeFrontierRequest) returns (MaterializeFrontierResponse);
+  rpc ProjectAutonomousWorkToLayer0(ProjectWorkRequest) returns (ProjectWorkResponse);
+}
+
+service LeaseManagerService {
+  rpc AcquireScoutLease(ScoutLeaseRequest) returns (LeaseGrant);
+  rpc UpgradeToFinisherLease(FinisherUpgradeRequest) returns (LeaseGrant);
+  rpc AcquireReopenLease(ReopenLeaseRequest) returns (LeaseGrant);
+  rpc HeartbeatLease(stream LeaseHeartbeat) returns (stream LeaseAck);
+  rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
+}
+
+service DagCommitService {
+  rpc RegisterArtifact(RegisterArtifactRequest) returns (RegisterArtifactResponse);
+  rpc CommitVerifiedClaim(CommitVerifiedRequest) returns (CommitResponse);
+  rpc CommitFalsifiedPath(CommitFalsifiedRequest) returns (CommitResponse);
+  rpc CommitStagingCheckpoint(StagingCheckpointRequest) returns (CommitResponse);
+  rpc CompleteRebaseHeadToHead(RebaseCompletionRequest) returns (CommitResponse);
+  rpc RetractClaimCascade(RetractClaimRequest) returns (RetractResponse);
+}
+
+service DagQueryService {
+  rpc BuildCharterContext(CharterContextRequest) returns (CharterContextResponse);
+  rpc CheckOracleIndependence(OracleCheckRequest) returns (OracleCheckResponse);
+  rpc QuerySemanticCollisions(CollisionQueryRequest) returns (CollisionQueryResponse);
+  rpc StreamEpochDeltas(EpochStreamRequest) returns (stream DagEpochDelta);
+}
+
+message IngestBatchRequest { string source_uri = 1; string source_origin = 2; }
+message IngestBatchResponse { uint32 ingested_count = 1; uint32 merged_count = 2; }
+message MaterializeFrontierRequest { string topic_id = 1; uint32 top_n = 2; }
+message MaterializeFrontierResponse { repeated string materialized_claim_ids = 1; }
+message ProjectWorkRequest { string claim_id = 1; }
+message ProjectWorkResponse { string canonical_work_id = 1; }
+
+message ScoutLeaseRequest { string baseline_id = 1; string contract_id = 2; string charter_id = 3; uint32 k_max = 4; }
+message FinisherUpgradeRequest { string baseline_id = 1; string contract_id = 2; string mechanism_cluster_id = 3; string charter_id = 4; }
+message ReopenLeaseRequest { string falsified_claim_id = 1; string witness_id = 2; string charter_id = 3; }
+message LeaseGrant { string lease_id = 1; bytes lease_key = 2; uint64 fencing_token = 3; double expires_at = 4; }
+message LeaseHeartbeat { string lease_id = 1; uint64 fencing_token = 2; }
+message LeaseAck { bool valid = 1; double new_expires_at = 2; }
+message ReleaseLeaseRequest { string lease_id = 1; uint64 fencing_token = 2; }
+message ReleaseLeaseResponse { bool released = 1; }
+
+message RegisterArtifactRequest { bytes artifact_hash = 1; string kind = 2; bool is_foundational = 3; string storage_uri = 4; repeated bytes parents = 5; }
+message RegisterArtifactResponse { bool registered = 1; }
+message CommitVerifiedRequest { string payload_json = 1; }
+message CommitFalsifiedRequest { string payload_json = 1; }
+message StagingCheckpointRequest { string payload_json = 1; }
+message RebaseCompletionRequest { string candidate_claim_id = 1; string challenger_sota_id = 2; bool candidate_wins = 3; }
+message RetractClaimRequest { string claim_id = 1; string reason = 2; }
+message CommitResponse { string status = 1; string claim_id = 2; uint64 dag_epoch = 3; }
+message RetractResponse { repeated string affected_claim_ids = 1; uint64 dag_epoch = 2; }
+
+message CharterContextRequest { string baseline_id = 1; string contract_id = 2; repeated bytes active_assumption_hashes = 3; repeated float bottleneck_vec = 4; uint32 token_budget = 5; }
+message CharterContextResponse { string context_json = 1; uint32 tokens_used = 2; }
+message OracleCheckRequest { bytes candidate_artifact_hash = 1; string contract_id = 2; }
+message OracleCheckResponse { bool independent = 1; }
+message CollisionQueryRequest { string vertical = 1; repeated float bottleneck_vec = 2; repeated float mechanism_vec = 3; uint32 top_k = 4; }
+message CollisionQueryResponse { string collisions_json = 1; }
+message EpochStreamRequest { uint64 after_epoch = 1; string topic_id = 2; }
+message DagEpochDelta { uint64 dag_epoch = 1; string event_type = 2; string topic_id = 3; string payload_json = 4; }

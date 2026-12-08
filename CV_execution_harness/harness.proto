@@ -1,0 +1,85 @@
+syntax = "proto3";
+package swarm.harness.v1;
+
+service ExecutionHarnessService {
+  rpc SubmitExperiment(ExperimentRequest) returns (ExecutionHandle);
+  rpc AppendReplicates(AppendReplicatesRequest) returns (ExecutionHandle);
+  rpc WatchExecution(ExecutionHandle) returns (stream ExecutionEvent);
+  rpc CancelExecution(CancelRequest) returns (CancelAck);
+  rpc GetSignedReceipt(ExecutionHandle) returns (DSSEEnvelope);
+}
+
+enum ExecutionStage {
+  STAGE_UNSPECIFIED = 0;
+  SUBSET = 1;
+  FULL_SET = 2;
+  ABLATION = 3;
+  VERIFIER_SEALED = 4;
+  REBASE_HEAD_TO_HEAD = 5;
+}
+
+enum DomainVertical {
+  VERTICAL_UNSPECIFIED = 0;
+  ML_AI_SYSTEMS = 1;
+  PHYSICS_MATERIALS_CHEM = 2;
+  COMP_BIO_WETLAB = 3;
+  ALGORITHMS_DISTRIBUTED_SYS = 4;
+  FORMAL_MATH_PROOFS = 5;
+  OTHER_EMPIRICAL = 6;
+}
+
+enum PayloadType {
+  PAYLOAD_UNSPECIFIED = 0;
+  GIT_PATCH = 1;
+  SIM_INPUT_DECK = 2;
+  PROTOCOL_DSL = 3;
+  PROOF_SCRIPT = 4;
+  CONTAINER_OVERLAY = 5;
+}
+
+message ExecutionHandle { string execution_id = 1; string state = 2; }
+message ExecutionEvent { string execution_id = 1; string state = 2; uint32 replicates_completed = 3; }
+message CancelRequest { string execution_id = 1; string reason = 2; }
+message CancelAck { bool cancelled = 1; }
+
+message ResourceQuota {
+  uint64 max_wall_sec = 1;
+  double max_ncu_credits = 2;
+  double max_dollar_spend = 3;
+  uint64 max_memory_bytes = 4;
+}
+
+message ExperimentRequest {
+  string idempotency_key = 1;
+  string charter_id = 2;
+  string lease_id = 3;
+  uint64 fencing_token = 4;
+  string evaluation_contract_id = 5;
+  DomainVertical vertical = 6;
+  ExecutionStage stage = 7;
+  bytes baseline_artifact_hash = 8;
+  bytes candidate_artifact_hash = 9;
+  bytes lockfile_hash = 10;
+  PayloadType payload_type = 11;
+  string payload_uri = 12;
+  uint32 replicate_start_idx = 13;
+  uint32 replicate_count = 14;
+  map<string, string> ablation_mask = 15;
+  ResourceQuota quota = 16;
+  string biosafety_approval_jwt = 17;
+}
+
+message AppendReplicatesRequest {
+  string parent_execution_id = 1;
+  string lease_id = 2;
+  uint64 fencing_token = 3;
+  uint32 additional_replicates = 4;
+  ResourceQuota incremental_quota = 5;
+}
+
+message DSSEEnvelope {
+  string payload_type = 1;
+  bytes serialized_payload = 2;
+  string signer_key_id = 3;
+  bytes ed25519_signature = 4;
+}

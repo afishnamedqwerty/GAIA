@@ -1,0 +1,1525 @@
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from GAIA_engine.models import (
+    AcyclicityViolationError,
+    ArtifactKind,
+    ArtifactRecord,
+    AssumptionRecord,
+    ClaimRecord,
+    CommitResult,
+    CounterfactualPrior,
+    DagEdge,
+    DagEpochDelta,
+    DomainVertical,
+    Ed25519KeyPair,
+    EdgeKind,
+    EpistemicStatus,
+    EvaluationContract,
+    ExperimentRunRecord,
+    OracleCycleViolationError,
+    OracleExhaustedError,
+    SignatureVerificationError,
+    StaleFencingTokenError,
+    TopicCluster,
+    canonical_json_bytes,
+    compute_footprint_overlap,
+    cosine_similarity,
+    new_id,
+    sha256_hex,
+)
+
+
+class EpistemicDAG:
+    """Layer 1 Transactional Epistemic DAG (ACID SERIALIZABLE semantics over SQLite WAL).
+
+    Enforces Formal System Invariants I1-I6 from SPEC-SUBSYS-01-WKDAG:
+      I1: Causal & Dominance Acyclicity (DERIVES_FROM, SUPERSEDES)
+      I2: Oracle Independence via materialized transitive artifact_epistemic_ancestry
+      I3: Bitemporal Immutability & content-addressed SHA-256 bindings
+      I4: Fenced Linearizable Ownership via lease_fencing_watermarks
+      I5: Budgeted Holdout Conservation & Thresholdout activation at 70%
+      I6: Assumption-Scoped Counterfactual Retrieval & AST-Orthogonality Rebase Triage
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        trusted_verifier_keys: dict[str, bytes] | None = None,
+    ):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.trusted_verifier_keys: dict[str, bytes] = dict(trusted_verifier_keys or {})
+        self._lock = threading.RLock()
+        self._outbox_subscribers: list[Callable[[DagEpochDelta], None]] = []
+        self._init_db()
+
+    def register_verifier_public_key(self, key_id: str, public_raw: bytes) -> None:
+        self.trusted_verifier_keys[key_id] = public_raw
+
+    def subscribe_outbox(self, callback: Callable[[DagEpochDelta], None]) -> None:
+        self._outbox_subscribers.append(callback)
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS dag_epoch_seq_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    current_epoch INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT OR IGNORE INTO dag_epoch_seq_state (id, current_epoch) VALUES (1, 0);
+
+                CREATE TABLE IF NOT EXISTS topic_clusters (
+                    topic_id TEXT PRIMARY KEY,
+                    parent_topic_id TEXT,
+                    vertical TEXT NOT NULL,
+                    assigned_orchestrator_id TEXT,
+                    human_boost_weight REAL NOT NULL DEFAULT 0.0 CHECK (human_boost_weight >= 0.0),
+                    human_mute_mask INTEGER NOT NULL DEFAULT 1 CHECK (human_mute_mask IN (0, 1)),
+                    priority_potential REAL NOT NULL DEFAULT 0.0,
+                    saturation_score REAL NOT NULL DEFAULT 0.0,
+                    updated_epoch INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS vertical_fdr_epochs (
+                    vertical TEXT NOT NULL,
+                    fdr_epoch_num INTEGER NOT NULL,
+                    alpha_global REAL NOT NULL DEFAULT 0.01,
+                    tests_conducted INTEGER NOT NULL DEFAULT 0,
+                    max_tests_per_epoch INTEGER NOT NULL DEFAULT 5000,
+                    discoveries_count INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    started_epoch INTEGER NOT NULL,
+                    closed_epoch INTEGER,
+                    PRIMARY KEY (vertical, fdr_epoch_num)
+                );
+
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    artifact_hash TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    is_foundational_runtime INTEGER NOT NULL DEFAULT 0,
+                    storage_uri TEXT NOT NULL,
+                    lockfile_hash TEXT,
+                    ast_footprint_manifest_json TEXT NOT NULL DEFAULT '{}',
+                    source_layer0_repo_sha TEXT,
+                    created_epoch INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS artifact_direct_parents (
+                    child_hash TEXT NOT NULL REFERENCES artifacts(artifact_hash),
+                    parent_hash TEXT NOT NULL REFERENCES artifacts(artifact_hash),
+                    PRIMARY KEY (child_hash, parent_hash),
+                    CHECK (child_hash <> parent_hash)
+                );
+
+                CREATE TABLE IF NOT EXISTS artifact_epistemic_ancestry (
+                    descendant_hash TEXT NOT NULL REFERENCES artifacts(artifact_hash),
+                    ancestor_hash TEXT NOT NULL REFERENCES artifacts(artifact_hash),
+                    min_depth INTEGER NOT NULL CHECK (min_depth >= 0),
+                    PRIMARY KEY (descendant_hash, ancestor_hash)
+                );
+                CREATE INDEX IF NOT EXISTS idx_anc_rev ON artifact_epistemic_ancestry (ancestor_hash, descendant_hash);
+
+                CREATE TABLE IF NOT EXISTS assumptions (
+                    assumption_id TEXT PRIMARY KEY,
+                    canonical_hash TEXT UNIQUE NOT NULL,
+                    vertical TEXT NOT NULL,
+                    predicate_spec_json TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('HELD', 'RELAXED', 'FALSIFIED')),
+                    created_epoch INTEGER NOT NULL,
+                    invalidated_epoch INTEGER,
+                    invalidating_claim_id TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS evaluation_contracts (
+                    contract_id TEXT PRIMARY KEY,
+                    vertical TEXT NOT NULL,
+                    contract_version INTEGER NOT NULL DEFAULT 1,
+                    harness_image_digest TEXT NOT NULL,
+                    subset_oracle_uri TEXT NOT NULL,
+                    sealed_oracle_shard_ref TEXT NOT NULL,
+                    oracle_root_artifact_hashes_json TEXT NOT NULL,
+                    primary_metric_spec_json TEXT NOT NULL,
+                    rope_delta_min REAL NOT NULL CHECK (rope_delta_min >= 0.0),
+                    pareto_constraints_json TEXT NOT NULL,
+                    invariants_spec_json TEXT NOT NULL,
+                    holdout_queries_used INTEGER NOT NULL DEFAULT 0,
+                    holdout_query_budget INTEGER NOT NULL DEFAULT 250,
+                    thresholdout_active INTEGER NOT NULL DEFAULT 0,
+                    thresholdout_params_json TEXT NOT NULL,
+                    contract_status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    created_epoch INTEGER NOT NULL,
+                    CHECK (holdout_queries_used <= holdout_query_budget)
+                );
+
+                CREATE TABLE IF NOT EXISTS claims (
+                    claim_id TEXT PRIMARY KEY,
+                    topic_id TEXT NOT NULL REFERENCES topic_clusters(topic_id),
+                    vertical TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    contract_id TEXT NOT NULL REFERENCES evaluation_contracts(contract_id),
+                    target_baseline_id TEXT,
+                    source_layer0_work_id TEXT,
+                    source_span_ids_json TEXT NOT NULL DEFAULT '[]',
+                    artifact_hash TEXT NOT NULL REFERENCES artifacts(artifact_hash),
+                    manuscript_pdf_hash TEXT,
+                    mechanism_canonical_key TEXT NOT NULL,
+                    bottleneck_vec_json TEXT NOT NULL,
+                    mechanism_vec_json TEXT NOT NULL,
+                    mechanism_spec_json TEXT NOT NULL,
+                    ast_footprint_ops_json TEXT NOT NULL DEFAULT '{}',
+                    assumption_hashes_json TEXT NOT NULL DEFAULT '[]',
+                    statistics_json TEXT NOT NULL,
+                    ablation_attribution_json TEXT,
+                    failure_taxonomy_json TEXT NOT NULL DEFAULT '[]',
+                    reopen_trigger_hashes_json TEXT NOT NULL DEFAULT '[]',
+                    dag_epoch_read INTEGER NOT NULL,
+                    dag_epoch_commit INTEGER NOT NULL,
+                    verifier_key_id TEXT,
+                    verifier_signature TEXT,
+                    reproduction_divergence REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_cl_topic_status ON claims (topic_id, status);
+                CREATE INDEX IF NOT EXISTS idx_cl_base_contract ON claims (target_baseline_id, contract_id, status);
+                CREATE INDEX IF NOT EXISTS idx_cl_mech_key ON claims (mechanism_canonical_key);
+
+                CREATE TABLE IF NOT EXISTS experiment_runs (
+                    run_id TEXT PRIMARY KEY,
+                    claim_id TEXT NOT NULL REFERENCES claims(claim_id),
+                    contract_id TEXT NOT NULL REFERENCES evaluation_contracts(contract_id),
+                    stage TEXT NOT NULL,
+                    artifact_hash TEXT NOT NULL REFERENCES artifacts(artifact_hash),
+                    replicates_count INTEGER NOT NULL CHECK (replicates_count > 0),
+                    signed_metric_series_json TEXT NOT NULL,
+                    invariant_report_json TEXT NOT NULL,
+                    resource_telemetry_json TEXT NOT NULL,
+                    harness_signature TEXT NOT NULL,
+                    compute_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    executed_epoch INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS dag_edges (
+                    edge_id TEXT PRIMARY KEY,
+                    src_claim_id TEXT NOT NULL REFERENCES claims(claim_id),
+                    dst_claim_id TEXT NOT NULL REFERENCES claims(claim_id),
+                    kind TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_epoch INTEGER NOT NULL,
+                    UNIQUE (src_claim_id, dst_claim_id, kind),
+                    CHECK (src_claim_id <> dst_claim_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ed_src ON dag_edges (src_claim_id, kind);
+                CREATE INDEX IF NOT EXISTS idx_ed_dst ON dag_edges (dst_claim_id, kind);
+
+                CREATE TABLE IF NOT EXISTS lease_fencing_watermarks (
+                    lease_key TEXT PRIMARY KEY,
+                    max_fencing_token INTEGER NOT NULL,
+                    active_charter_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS dag_epoch_outbox (
+                    dag_epoch INTEGER PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    published INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                """
+            )
+            # Initialize active FDR epoch for every vertical
+            for v in DomainVertical:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO vertical_fdr_epochs
+                    (vertical, fdr_epoch_num, alpha_global, tests_conducted, max_tests_per_epoch, discoveries_count, is_active, started_epoch)
+                    VALUES (?, 1, 0.01, 0, 5000, 0, 1, 0)
+                    """,
+                    (v.value,),
+                )
+
+    def current_epoch(self) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT current_epoch FROM dag_epoch_seq_state WHERE id = 1").fetchone()
+            return int(row["current_epoch"]) if row else 0
+
+    def _next_epoch(self, conn: sqlite3.Connection) -> int:
+        conn.execute("UPDATE dag_epoch_seq_state SET current_epoch = current_epoch + 1 WHERE id = 1")
+        row = conn.execute("SELECT current_epoch FROM dag_epoch_seq_state WHERE id = 1").fetchone()
+        return int(row["current_epoch"])
+
+    def _emit_outbox(
+        self, conn: sqlite3.Connection, epoch: int, event_type: str, topic_id: str, payload: dict[str, Any]
+    ) -> DagEpochDelta:
+        now = time.time()
+        conn.execute(
+            "INSERT INTO dag_epoch_outbox (dag_epoch, event_type, topic_id, payload_json, published, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+            (epoch, event_type, topic_id, json.dumps(payload), now),
+        )
+        return DagEpochDelta(dag_epoch=epoch, event_type=event_type, topic_id=topic_id, payload=payload, created_at=now)
+
+    def _notify_subscribers(self, delta: DagEpochDelta) -> None:
+        for cb in self._outbox_subscribers:
+            try:
+                cb(delta)
+            except Exception:
+                pass
+
+    # =========================================================================
+    # Topic Clusters, Assumptions, Artifacts (Invariant I2) & Contracts
+    # =========================================================================
+
+    def upsert_topic_cluster(self, topic: TopicCluster) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO topic_clusters
+                    (topic_id, parent_topic_id, vertical, assigned_orchestrator_id,
+                     human_boost_weight, human_mute_mask, priority_potential, saturation_score, updated_epoch)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(topic_id) DO UPDATE SET
+                        parent_topic_id = COALESCE(excluded.parent_topic_id, topic_clusters.parent_topic_id),
+                        assigned_orchestrator_id = COALESCE(excluded.assigned_orchestrator_id, topic_clusters.assigned_orchestrator_id),
+                        human_boost_weight = excluded.human_boost_weight,
+                        human_mute_mask = excluded.human_mute_mask,
+                        priority_potential = excluded.priority_potential,
+                        saturation_score = excluded.saturation_score,
+                        updated_epoch = excluded.updated_epoch
+                    """,
+                    (
+                        topic.topic_id,
+                        topic.parent_topic_id,
+                        topic.vertical.value,
+                        topic.assigned_orchestrator_id,
+                        topic.human_boost_weight,
+                        topic.human_mute_mask,
+                        topic.priority_potential,
+                        topic.saturation_score,
+                        topic.updated_epoch,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def list_topic_clusters(self, vertical: DomainVertical | None = None) -> list[TopicCluster]:
+        with self._lock, self._connect() as conn:
+            if vertical is None:
+                rows = conn.execute("SELECT * FROM topic_clusters").fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM topic_clusters WHERE vertical = ?", (vertical.value,)).fetchall()
+            return [
+                TopicCluster(
+                    topic_id=r["topic_id"],
+                    parent_topic_id=r["parent_topic_id"],
+                    vertical=DomainVertical(r["vertical"]),
+                    assigned_orchestrator_id=r["assigned_orchestrator_id"],
+                    human_boost_weight=r["human_boost_weight"],
+                    human_mute_mask=r["human_mute_mask"],
+                    priority_potential=r["priority_potential"],
+                    saturation_score=r["saturation_score"],
+                    updated_epoch=r["updated_epoch"],
+                )
+                for r in rows
+            ]
+
+    def register_assumption(self, predicate_spec: dict[str, Any], vertical: DomainVertical) -> AssumptionRecord:
+        c_hash = sha256_hex(canonical_json_bytes(predicate_spec))
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT * FROM assumptions WHERE canonical_hash = ?", (c_hash,)
+                ).fetchone()
+                if existing:
+                    conn.execute("COMMIT")
+                    return self._row_to_assumption(existing)
+                aid = new_id("asm")
+                epoch = self.current_epoch()
+                conn.execute(
+                    """
+                    INSERT INTO assumptions (assumption_id, canonical_hash, vertical, predicate_spec_json, status, created_epoch)
+                    VALUES (?, ?, ?, ?, 'HELD', ?)
+                    """,
+                    (aid, c_hash, vertical.value, json.dumps(predicate_spec, sort_keys=True), epoch),
+                )
+                conn.execute("COMMIT")
+                return AssumptionRecord(
+                    assumption_id=aid,
+                    canonical_hash=c_hash,
+                    vertical=vertical,
+                    predicate_spec=predicate_spec,
+                    status="HELD",
+                    created_epoch=epoch,
+                )
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def register_artifact_with_ancestry(self, artifact: ArtifactRecord) -> None:
+        """Register artifact and atomically maintain transitive epistemic ancestry closure (Invariant I2)."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                epoch = artifact.created_epoch or self.current_epoch()
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO artifacts
+                    (artifact_hash, kind, is_foundational_runtime, storage_uri, lockfile_hash,
+                     ast_footprint_manifest_json, source_layer0_repo_sha, created_epoch)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        artifact.artifact_hash,
+                        artifact.kind.value,
+                        1 if artifact.is_foundational_runtime else 0,
+                        artifact.storage_uri,
+                        artifact.lockfile_hash,
+                        json.dumps(artifact.ast_footprint_manifest),
+                        artifact.source_layer0_repo_sha,
+                        epoch,
+                    ),
+                )
+
+                if not artifact.is_foundational_runtime:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO artifact_epistemic_ancestry (descendant_hash, ancestor_hash, min_depth) VALUES (?, ?, 0)",
+                        (artifact.artifact_hash, artifact.artifact_hash),
+                    )
+                    for p_hash in artifact.parent_hashes:
+                        if p_hash == artifact.artifact_hash:
+                            continue
+                        # Ensure parent exists (auto-stub if external)
+                        parent_row = conn.execute(
+                            "SELECT is_foundational_runtime FROM artifacts WHERE artifact_hash = ?", (p_hash,)
+                        ).fetchone()
+                        if parent_row is None:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO artifacts
+                                (artifact_hash, kind, is_foundational_runtime, storage_uri, created_epoch)
+                                VALUES (?, 'CODE_REPO', 0, ?, ?)
+                                """,
+                                (p_hash, f"cas://auto/{p_hash}", epoch),
+                            )
+                            conn.execute(
+                                "INSERT OR IGNORE INTO artifact_epistemic_ancestry (descendant_hash, ancestor_hash, min_depth) VALUES (?, ?, 0)",
+                                (p_hash, p_hash),
+                            )
+                            parent_is_foundational = False
+                        else:
+                            parent_is_foundational = bool(parent_row["is_foundational_runtime"])
+
+                        conn.execute(
+                            "INSERT OR IGNORE INTO artifact_direct_parents (child_hash, parent_hash) VALUES (?, ?)",
+                            (artifact.artifact_hash, p_hash),
+                        )
+                        if not parent_is_foundational:
+                            anc_rows = conn.execute(
+                                "SELECT ancestor_hash, min_depth FROM artifact_epistemic_ancestry WHERE descendant_hash = ?",
+                                (p_hash,),
+                            ).fetchall()
+                            for anc in anc_rows:
+                                new_depth = int(anc["min_depth"]) + 1
+                                conn.execute(
+                                    """
+                                    INSERT INTO artifact_epistemic_ancestry (descendant_hash, ancestor_hash, min_depth)
+                                    VALUES (?, ?, ?)
+                                    ON CONFLICT(descendant_hash, ancestor_hash) DO UPDATE SET
+                                        min_depth = MIN(artifact_epistemic_ancestry.min_depth, excluded.min_depth)
+                                    """,
+                                    (artifact.artifact_hash, anc["ancestor_hash"], new_depth),
+                                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_transitive_artifact_lineage(self, artifact_hash: str) -> frozenset[str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT ancestor_hash FROM artifact_epistemic_ancestry WHERE descendant_hash = ?",
+                (artifact_hash,),
+            ).fetchall()
+            return frozenset(r["ancestor_hash"] for r in rows)
+
+    def assert_oracle_independence(self, candidate_hash: str, contract_id: str) -> bool:
+        """Invariant I2: O(1) indexed intersection check between A_ep*(cand) and A_ep*(O_c)."""
+        with self._lock, self._connect() as conn:
+            return self._assert_oracle_independence_tx(conn, candidate_hash, contract_id)
+
+    def _assert_oracle_independence_tx(
+        self, conn: sqlite3.Connection, candidate_hash: str, contract_id: str
+    ) -> bool:
+        row = conn.execute(
+            "SELECT oracle_root_artifact_hashes_json FROM evaluation_contracts WHERE contract_id = ?",
+            (contract_id,),
+        ).fetchone()
+        if row is None:
+            return True
+        oracle_roots: list[str] = json.loads(row["oracle_root_artifact_hashes_json"])
+        if not oracle_roots:
+            return True
+        placeholders = ",".join("?" for _ in oracle_roots)
+        overlap = conn.execute(
+            f"""
+            SELECT 1
+            FROM artifact_epistemic_ancestry cand_anc
+            JOIN artifact_epistemic_ancestry orac_anc
+              ON cand_anc.ancestor_hash = orac_anc.ancestor_hash
+            WHERE cand_anc.descendant_hash = ?
+              AND orac_anc.descendant_hash IN ({placeholders})
+            LIMIT 1
+            """,
+            (candidate_hash, *oracle_roots),
+        ).fetchone()
+        return overlap is None
+
+    def register_evaluation_contract(self, contract: EvaluationContract) -> None:
+        # Ensure all oracle roots are registered as non-foundational epistemic artifacts
+        for oh in contract.oracle_root_artifact_hashes:
+            self.register_artifact_with_ancestry(
+                ArtifactRecord(
+                    artifact_hash=oh,
+                    kind=ArtifactKind.DATASET_SHARD,
+                    storage_uri=contract.sealed_oracle_shard_ref,
+                    is_foundational_runtime=False,
+                    created_epoch=contract.created_epoch,
+                )
+            )
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO evaluation_contracts (
+                        contract_id, vertical, contract_version, harness_image_digest,
+                        subset_oracle_uri, sealed_oracle_shard_ref, oracle_root_artifact_hashes_json,
+                        primary_metric_spec_json, rope_delta_min, pareto_constraints_json,
+                        invariants_spec_json, holdout_queries_used, holdout_query_budget,
+                        thresholdout_active, thresholdout_params_json, contract_status, created_epoch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        contract.contract_id,
+                        contract.vertical.value,
+                        contract.contract_version,
+                        contract.harness_image_digest,
+                        contract.subset_oracle_uri,
+                        contract.sealed_oracle_shard_ref,
+                        json.dumps(list(contract.oracle_root_artifact_hashes)),
+                        json.dumps(contract.primary_metric_spec),
+                        contract.rope_delta_min,
+                        json.dumps(contract.pareto_constraints),
+                        json.dumps(contract.invariants_spec),
+                        contract.holdout_queries_used,
+                        contract.holdout_query_budget,
+                        1 if contract.thresholdout_active else 0,
+                        json.dumps(contract.thresholdout_params),
+                        contract.contract_status,
+                        contract.created_epoch or self.current_epoch(),
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_contract(self, contract_id: str) -> EvaluationContract | None:
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                "SELECT * FROM evaluation_contracts WHERE contract_id = ?", (contract_id,)
+            ).fetchone()
+            return self._row_to_contract(r) if r else None
+
+    def rotate_contract_oracle_shard(
+        self, contract_id: str, new_shard_ref: str, new_oracle_roots: Sequence[str], new_budget: int | None = None
+    ) -> EvaluationContract:
+        """Rotate an exhausted contract's sealed holdout shard and reset holdout_queries_used."""
+        for oh in new_oracle_roots:
+            self.register_artifact_with_ancestry(
+                ArtifactRecord(
+                    artifact_hash=oh,
+                    kind=ArtifactKind.DATASET_SHARD,
+                    storage_uri=new_shard_ref,
+                    is_foundational_runtime=False,
+                )
+            )
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM evaluation_contracts WHERE contract_id = ?", (contract_id,)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown contract_id: {contract_id}")
+                budget = new_budget or int(row["holdout_query_budget"])
+                conn.execute(
+                    """
+                    UPDATE evaluation_contracts
+                    SET sealed_oracle_shard_ref = ?,
+                        oracle_root_artifact_hashes_json = ?,
+                        holdout_queries_used = 0,
+                        holdout_query_budget = ?,
+                        thresholdout_active = 0,
+                        contract_status = 'ACTIVE',
+                        contract_version = contract_version + 1
+                    WHERE contract_id = ?
+                    """,
+                    (new_shard_ref, json.dumps(list(new_oracle_roots)), budget, contract_id),
+                )
+                updated = conn.execute(
+                    "SELECT * FROM evaluation_contracts WHERE contract_id = ?", (contract_id,)
+                ).fetchone()
+                conn.execute("COMMIT")
+                return self._row_to_contract(updated)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    # =========================================================================
+    # Fencing Watermarks (Invariant I4) & Edge Acyclicity (Invariant I1)
+    # =========================================================================
+
+    def upsert_fencing_watermark(self, lease_key: str, fencing_token: int, charter_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO lease_fencing_watermarks (lease_key, max_fencing_token, active_charter_id, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(lease_key) DO UPDATE SET
+                        max_fencing_token = MAX(lease_fencing_watermarks.max_fencing_token, excluded.max_fencing_token),
+                        active_charter_id = CASE
+                            WHEN excluded.max_fencing_token >= lease_fencing_watermarks.max_fencing_token
+                            THEN excluded.active_charter_id
+                            ELSE lease_fencing_watermarks.active_charter_id
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (lease_key, fencing_token, charter_id, time.time()),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def _insert_edge_tx(
+        self,
+        conn: sqlite3.Connection,
+        src_claim_id: str,
+        dst_claim_id: str,
+        kind: EdgeKind,
+        epoch: int,
+        metadata: dict[str, Any] | None = None,
+    ) -> str:
+        if src_claim_id == dst_claim_id:
+            raise AcyclicityViolationError(f"Self-loop disallowed: {src_claim_id}")
+
+        # Invariant I1: Check reachability from dst -> src across DERIVES_FROM / SUPERSEDES
+        if kind in (EdgeKind.DERIVES_FROM, EdgeKind.SUPERSEDES):
+            visited: set[str] = {dst_claim_id}
+            queue: deque[str] = deque([dst_claim_id])
+            depth = 0
+            while queue and depth < 1000:
+                depth += 1
+                curr = queue.popleft()
+                if curr == src_claim_id:
+                    raise AcyclicityViolationError(
+                        f"INVARIANT_I1_VIOLATION: Edge ({src_claim_id} -> {dst_claim_id}, {kind.value}) introduces a cycle"
+                    )
+                rows = conn.execute(
+                    "SELECT dst_claim_id FROM dag_edges WHERE src_claim_id = ? AND kind IN ('DERIVES_FROM', 'SUPERSEDES')",
+                    (curr,),
+                ).fetchall()
+                for r in rows:
+                    nxt = r["dst_claim_id"]
+                    if nxt == src_claim_id:
+                        raise AcyclicityViolationError(
+                            f"INVARIANT_I1_VIOLATION: Edge ({src_claim_id} -> {dst_claim_id}, {kind.value}) introduces a cycle"
+                        )
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        queue.append(nxt)
+
+        edge_id = new_id("edge")
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO dag_edges (edge_id, src_claim_id, dst_claim_id, kind, metadata_json, created_epoch)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (edge_id, src_claim_id, dst_claim_id, kind.value, json.dumps(metadata or {}), epoch),
+        )
+        return edge_id
+
+    def add_edge(
+        self, src_claim_id: str, dst_claim_id: str, kind: EdgeKind, metadata: dict[str, Any] | None = None
+    ) -> str:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                epoch = self.current_epoch()
+                eid = self._insert_edge_tx(conn, src_claim_id, dst_claim_id, kind, epoch, metadata)
+                conn.execute("COMMIT")
+                return eid
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    # =========================================================================
+    # Staging External Baselines & Optimistic MVCC Verified Commit Protocol
+    # =========================================================================
+
+    def insert_claim_direct(self, claim: ClaimRecord) -> int:
+        """Insert a baseline/staged claim (e.g. EXTERNAL_UNREPRODUCED or reproduced baseline)."""
+        if claim.status == EpistemicStatus.VERIFIED_CLAIM and not (claim.verifier_signature and claim.verifier_key_id):
+            raise SignatureVerificationError("VERIFIED_CLAIM requires verifier_key_id and verifier_signature")
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                epoch = self._next_epoch(conn)
+                claim.dag_epoch_commit = epoch
+                self._insert_claim_row(conn, claim)
+                delta = self._emit_outbox(
+                    conn,
+                    epoch,
+                    f"CLAIM_{claim.status.value}",
+                    claim.topic_id,
+                    {"claim_id": claim.claim_id, "status": claim.status.value},
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._notify_subscribers(delta)
+        return epoch
+
+    def promote_external_baseline(
+        self,
+        claim_id: str,
+        reproduced: bool,
+        verifier_key_id: str,
+        verifier_signature: str,
+        repro_stats: dict[str, Any],
+    ) -> int:
+        """Transition EXTERNAL_UNREPRODUCED -> VERIFIED_CLAIM or FALSIFIED_PATH after harness repro."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown claim_id: {claim_id}")
+                epoch = self._next_epoch(conn)
+                if reproduced:
+                    conn.execute(
+                        """
+                        UPDATE claims
+                        SET status = 'VERIFIED_CLAIM',
+                            statistics_json = ?,
+                            verifier_key_id = ?,
+                            verifier_signature = ?,
+                            dag_epoch_commit = ?
+                        WHERE claim_id = ?
+                        """,
+                        (json.dumps(repro_stats), verifier_key_id, verifier_signature, epoch, claim_id),
+                    )
+                    ev_type = "BASELINE_REPRODUCED_VERIFIED"
+                else:
+                    conn.execute(
+                        """
+                        UPDATE claims
+                        SET status = 'FALSIFIED_PATH',
+                            failure_taxonomy_json = ?,
+                            statistics_json = ?,
+                            dag_epoch_commit = ?
+                        WHERE claim_id = ?
+                        """,
+                        (json.dumps(["EXTERNAL_REPRODUCTION_FAILURE"]), json.dumps(repro_stats), epoch, claim_id),
+                    )
+                    ev_type = "BASELINE_REPRODUCTION_FAILED"
+                delta = self._emit_outbox(conn, epoch, ev_type, row["topic_id"], {"claim_id": claim_id})
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._notify_subscribers(delta)
+        return epoch
+
+    def commit_verified_bundle(
+        self,
+        claim: ClaimRecord,
+        lease_key: str,
+        fencing_token: int,
+        attestation_payload: bytes,
+        attestation_signature_hex: str,
+        verifier_key_id: str,
+        bypass_signature_check: bool = False,
+        supersedes_baseline: bool = True,
+    ) -> CommitResult:
+        """Optimistic MVCC Commit & AST-Orthogonality Rebase Triage (Subsystem 1 Section 4.2)."""
+        # Step 1: Stateless cryptographic Ed25519 verification outside DB transaction
+        if not bypass_signature_check:
+            pub = self.trusted_verifier_keys.get(verifier_key_id)
+            if pub is None:
+                raise SignatureVerificationError(f"Untrusted verifier_key_id: {verifier_key_id}")
+            sig_bytes = bytes.fromhex(attestation_signature_hex)
+            if not Ed25519KeyPair.verify_with_public_bytes(pub, sig_bytes, attestation_payload):
+                raise SignatureVerificationError("Invalid Ed25519 VerifierAttestation signature")
+
+        claim.verifier_key_id = verifier_key_id
+        claim.verifier_signature = attestation_signature_hex
+
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # Step 2: Invariant I4 (Fencing Token Validation)
+                wm = conn.execute(
+                    "SELECT * FROM lease_fencing_watermarks WHERE lease_key = ?", (lease_key,)
+                ).fetchone()
+                if wm is None or fencing_token < int(wm["max_fencing_token"]):
+                    raise StaleFencingTokenError(
+                        f"Lease preempted: token {fencing_token} < watermark {wm['max_fencing_token'] if wm else 'NONE'}"
+                    )
+
+                # Step 3: Invariant I2 (Oracle Independence)
+                if not self._assert_oracle_independence_tx(conn, claim.artifact_hash, claim.contract_id):
+                    raise OracleCycleViolationError(
+                        f"Candidate artifact {claim.artifact_hash[:12]} shares epistemic ancestry with oracle"
+                    )
+
+                # Step 4: Invariant I5 (Holdout Query Budget & Online FDR Accounting)
+                contract_row = conn.execute(
+                    "SELECT * FROM evaluation_contracts WHERE contract_id = ?", (claim.contract_id,)
+                ).fetchone()
+                if contract_row is None:
+                    raise KeyError(f"Unknown evaluation_contract: {claim.contract_id}")
+                used = int(contract_row["holdout_queries_used"])
+                budget = int(contract_row["holdout_query_budget"])
+                if contract_row["contract_status"] != "ACTIVE" or used >= budget:
+                    raise OracleExhaustedError(
+                        f"Sealed holdout exhausted ({used}/{budget}) for contract {claim.contract_id}"
+                    )
+                new_used = used + 1
+                thresholdout_on = 1 if (new_used >= int(0.7 * budget)) else int(contract_row["thresholdout_active"])
+                new_status = "ORACLE_EXHAUSTED" if new_used >= budget else "ACTIVE"
+                conn.execute(
+                    """
+                    UPDATE evaluation_contracts
+                    SET holdout_queries_used = ?, thresholdout_active = ?, contract_status = ?
+                    WHERE contract_id = ?
+                    """,
+                    (new_used, thresholdout_on, new_status, claim.contract_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE vertical_fdr_epochs
+                    SET tests_conducted = tests_conducted + 1,
+                        discoveries_count = discoveries_count + 1
+                    WHERE vertical = ? AND is_active = 1
+                    """,
+                    (claim.vertical.value,),
+                )
+
+                # Step 5: SOTA Staleness Detection (MVCC Conflict Check)
+                newer_sota_rows = []
+                if claim.target_baseline_id:
+                    newer_sota_rows = conn.execute(
+                        """
+                        SELECT c.*
+                        FROM claims c
+                        JOIN dag_edges e ON e.src_claim_id = c.claim_id
+                        WHERE e.dst_claim_id = ?
+                          AND e.kind = 'SUPERSEDES'
+                          AND c.contract_id = ?
+                          AND c.status = 'VERIFIED_CLAIM'
+                          AND c.dag_epoch_commit > ?
+                        ORDER BY c.dag_epoch_commit ASC
+                        """,
+                        (claim.target_baseline_id, claim.contract_id, claim.dag_epoch_read),
+                    ).fetchall()
+
+                # Step 6: AST / Component Orthogonality Rebase Triage (Hazard #5 / Invariant I6)
+                new_epoch = self._next_epoch(conn)
+                claim.dag_epoch_commit = new_epoch
+
+                if not newer_sota_rows:
+                    # Case A: Clean fast-path commit
+                    claim.status = EpistemicStatus.VERIFIED_CLAIM
+                    self._insert_claim_row(conn, claim)
+                    if claim.target_baseline_id:
+                        self._insert_edge_tx(conn, claim.claim_id, claim.target_baseline_id, EdgeKind.DERIVES_FROM, new_epoch)
+                        if supersedes_baseline:
+                            self._insert_edge_tx(
+                                conn, claim.claim_id, claim.target_baseline_id, EdgeKind.SUPERSEDES, new_epoch
+                            )
+                            conn.execute(
+                                "UPDATE claims SET status = 'SUPERSEDED' WHERE claim_id = ? AND status = 'VERIFIED_CLAIM'",
+                                (claim.target_baseline_id,),
+                            )
+                    delta = self._emit_outbox(
+                        conn,
+                        new_epoch,
+                        "CLAIM_VERIFIED",
+                        claim.topic_id,
+                        {
+                            "claim_id": claim.claim_id,
+                            "target_baseline_id": claim.target_baseline_id,
+                            "supersedes": supersedes_baseline,
+                            "ast_footprint_ops": claim.ast_footprint_ops,
+                        },
+                    )
+                    conn.execute("COMMIT")
+                    result = CommitResult(status="COMMITTED", claim_id=claim.claim_id, dag_epoch=new_epoch)
+                else:
+                    latest_sota = self._row_to_claim(newer_sota_rows[-1])
+                    overlap = compute_footprint_overlap(
+                        cand_ops=claim.ast_footprint_ops,
+                        cand_assumptions=claim.assumption_hashes,
+                        sota_ops=latest_sota.ast_footprint_ops,
+                        sota_assumptions=latest_sota.assumption_hashes,
+                    )
+                    if overlap.is_disjoint and overlap.assumptions_compatible:
+                        # Case B: Orthogonal SOTA — commit parallel VERIFIED_CLAIM + Compositional Merge
+                        claim.status = EpistemicStatus.VERIFIED_CLAIM
+                        self._insert_claim_row(conn, claim)
+                        if claim.target_baseline_id:
+                            self._insert_edge_tx(
+                                conn, claim.claim_id, claim.target_baseline_id, EdgeKind.DERIVES_FROM, new_epoch
+                            )
+                        delta = self._emit_outbox(
+                            conn,
+                            new_epoch,
+                            "COMPOSITIONAL_MERGE_REQUIRED",
+                            claim.topic_id,
+                            {
+                                "claim_a": latest_sota.claim_id,
+                                "claim_b": claim.claim_id,
+                                "contract_id": claim.contract_id,
+                            },
+                        )
+                        conn.execute("COMMIT")
+                        result = CommitResult(
+                            status="COMMITTED_ORTHOGONAL_MERGE_QUEUED",
+                            claim_id=claim.claim_id,
+                            dag_epoch=new_epoch,
+                            details={"orthogonal_with": latest_sota.claim_id},
+                        )
+                    else:
+                        # Case C: Overlapping footprint — REBASING + Head-to-Head Rebase Dispatch
+                        claim.status = EpistemicStatus.REBASING
+                        self._insert_claim_row(conn, claim)
+                        delta = self._emit_outbox(
+                            conn,
+                            new_epoch,
+                            "HEAD_TO_HEAD_REBASE_DISPATCH",
+                            claim.topic_id,
+                            {
+                                "candidate_claim_id": claim.claim_id,
+                                "challenger_sota_id": latest_sota.claim_id,
+                                "frozen_artifact_hash": claim.artifact_hash,
+                                "symbol_overlap": sorted(overlap.symbol_overlap),
+                            },
+                        )
+                        conn.execute("COMMIT")
+                        result = CommitResult(
+                            status="REBASE_DISPATCHED",
+                            claim_id=claim.claim_id,
+                            dag_epoch=new_epoch,
+                            details={"challenger_sota_id": latest_sota.claim_id},
+                        )
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+        self._notify_subscribers(delta)
+        return result
+
+    def commit_falsified_path(
+        self,
+        claim: ClaimRecord,
+        lease_key: str | None = None,
+        fencing_token: int | None = None,
+    ) -> CommitResult:
+        """Commit an isolated FALSIFIED_PATH (negative evidence) into Layer 1."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if lease_key is not None and fencing_token is not None:
+                    wm = conn.execute(
+                        "SELECT max_fencing_token FROM lease_fencing_watermarks WHERE lease_key = ?", (lease_key,)
+                    ).fetchone()
+                    if wm is not None and fencing_token < int(wm["max_fencing_token"]):
+                        raise StaleFencingTokenError("Stale fencing token on FALSIFIED_PATH commit")
+
+                new_epoch = self._next_epoch(conn)
+                claim.status = EpistemicStatus.FALSIFIED_PATH
+                claim.dag_epoch_commit = new_epoch
+                self._insert_claim_row(conn, claim)
+                if claim.target_baseline_id:
+                    self._insert_edge_tx(conn, claim.claim_id, claim.target_baseline_id, EdgeKind.DERIVES_FROM, new_epoch)
+                delta = self._emit_outbox(
+                    conn,
+                    new_epoch,
+                    "PATH_FALSIFIED",
+                    claim.topic_id,
+                    {
+                        "claim_id": claim.claim_id,
+                        "failure_taxonomy": list(claim.failure_taxonomy),
+                    },
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._notify_subscribers(delta)
+        return CommitResult(status="FALSIFIED", claim_id=claim.claim_id, dag_epoch=new_epoch)
+
+    def commit_stalled_or_conjecture(self, claim: ClaimRecord, status: EpistemicStatus) -> CommitResult:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                new_epoch = self._next_epoch(conn)
+                claim.status = status
+                claim.dag_epoch_commit = new_epoch
+                self._insert_claim_row(conn, claim)
+                if claim.target_baseline_id:
+                    self._insert_edge_tx(conn, claim.claim_id, claim.target_baseline_id, EdgeKind.REFINES, new_epoch)
+                delta = self._emit_outbox(
+                    conn, new_epoch, f"CLAIM_{status.value}", claim.topic_id, {"claim_id": claim.claim_id}
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._notify_subscribers(delta)
+        return CommitResult(status=status.value, claim_id=claim.claim_id, dag_epoch=new_epoch)
+
+    def complete_rebase_head_to_head(
+        self, candidate_claim_id: str, challenger_sota_id: str, candidate_wins: bool
+    ) -> CommitResult:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cand = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (candidate_claim_id,)).fetchone()
+                if cand is None:
+                    raise KeyError(f"Unknown candidate claim: {candidate_claim_id}")
+                epoch = self._next_epoch(conn)
+                if candidate_wins:
+                    conn.execute(
+                        "UPDATE claims SET status = 'VERIFIED_CLAIM', dag_epoch_commit = ? WHERE claim_id = ?",
+                        (epoch, candidate_claim_id),
+                    )
+                    self._insert_edge_tx(conn, candidate_claim_id, challenger_sota_id, EdgeKind.SUPERSEDES, epoch)
+                    conn.execute(
+                        "UPDATE claims SET status = 'SUPERSEDED' WHERE claim_id = ?", (challenger_sota_id,)
+                    )
+                    ev_type = "REBASE_CANDIDATE_WON"
+                    st = "COMMITTED"
+                else:
+                    conn.execute(
+                        "UPDATE claims SET status = 'FALSIFIED_PATH', dag_epoch_commit = ? WHERE claim_id = ?",
+                        (epoch, candidate_claim_id),
+                    )
+                    ev_type = "REBASE_CANDIDATE_DOMINATED"
+                    st = "FALSIFIED"
+                delta = self._emit_outbox(
+                    conn,
+                    epoch,
+                    ev_type,
+                    cand["topic_id"],
+                    {"candidate_claim_id": candidate_claim_id, "challenger_sota_id": challenger_sota_id},
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._notify_subscribers(delta)
+        return CommitResult(status=st, claim_id=candidate_claim_id, dag_epoch=epoch)
+
+    # =========================================================================
+    # Assumption Invalidation Cascade & Retroactive Retraction Cascade
+    # =========================================================================
+
+    def invalidate_assumption(
+        self, assumption_canonical_hash: str, invalidating_claim_id: str, new_status: str = "RELAXED"
+    ) -> list[str]:
+        """Section 4.3: Relax/falsify an assumption and cascade INVALIDATED_BY edges onto FALSIFIED_PATHs."""
+        reopened_ids: list[str] = []
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                epoch = self._next_epoch(conn)
+                conn.execute(
+                    """
+                    UPDATE assumptions
+                    SET status = ?, invalidated_epoch = ?, invalidating_claim_id = ?
+                    WHERE canonical_hash = ?
+                    """,
+                    (new_status, epoch, invalidating_claim_id, assumption_canonical_hash),
+                )
+                rows = conn.execute(
+                    "SELECT claim_id, topic_id, reopen_trigger_hashes_json FROM claims WHERE status = 'FALSIFIED_PATH'"
+                ).fetchall()
+                affected_topics: set[str] = set()
+                for r in rows:
+                    triggers = set(json.loads(r["reopen_trigger_hashes_json"]))
+                    if assumption_canonical_hash in triggers:
+                        reopened_ids.append(r["claim_id"])
+                        affected_topics.add(r["topic_id"])
+                        self._insert_edge_tx(
+                            conn,
+                            r["claim_id"],
+                            invalidating_claim_id,
+                            EdgeKind.INVALIDATED_BY,
+                            epoch,
+                            {"assumption_hash": assumption_canonical_hash},
+                        )
+                topic_tag = next(iter(affected_topics), "GLOBAL")
+                delta = self._emit_outbox(
+                    conn,
+                    epoch,
+                    "ASSUMPTION_INVALIDATED",
+                    topic_tag,
+                    {
+                        "assumption_hash": assumption_canonical_hash,
+                        "invalidating_claim_id": invalidating_claim_id,
+                        "reopened_claim_ids": reopened_ids,
+                    },
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._notify_subscribers(delta)
+        return reopened_ids
+
+    def verify_reopen_witness(self, falsified_claim_id: str, witness_id: str) -> bool:
+        """Check witness.dag_epoch_commit > failed.dag_epoch_commit and canonical_hash in reopen_trigger_hashes."""
+        with self._lock, self._connect() as conn:
+            failed = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (falsified_claim_id,)).fetchone()
+            if failed is None or failed["status"] != "FALSIFIED_PATH":
+                return False
+            triggers = set(json.loads(failed["reopen_trigger_hashes_json"]))
+            failed_epoch = int(failed["dag_epoch_commit"])
+
+            # Check if witness is an assumption
+            asm = conn.execute(
+                "SELECT canonical_hash, invalidated_epoch FROM assumptions WHERE assumption_id = ? OR canonical_hash = ?",
+                (witness_id, witness_id),
+            ).fetchone()
+            if asm and asm["invalidated_epoch"] is not None:
+                return int(asm["invalidated_epoch"]) > failed_epoch and asm["canonical_hash"] in triggers
+
+            # Check if witness is a verified claim
+            wclaim = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (witness_id,)).fetchone()
+            if wclaim and wclaim["status"] == "VERIFIED_CLAIM":
+                return (
+                    int(wclaim["dag_epoch_commit"]) > failed_epoch
+                    and (
+                        wclaim["mechanism_canonical_key"] in triggers
+                        or wclaim["claim_id"] in triggers
+                        or bool(
+                            conn.execute(
+                                "SELECT 1 FROM dag_edges WHERE src_claim_id = ? AND dst_claim_id = ? AND kind = 'INVALIDATED_BY'",
+                                (falsified_claim_id, witness_id),
+                            ).fetchone()
+                        )
+                    )
+                )
+            return False
+
+    def retract_claim_cascade(self, claim_id: str, reason: str) -> list[str]:
+        """Section 6.2: Mark bad claim RETRACTED, cascade REBASING to descendants, restore SUPERSEDED parents."""
+        affected: list[str] = []
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                root = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
+                if root is None:
+                    raise KeyError(f"Unknown claim_id: {claim_id}")
+                epoch = self._next_epoch(conn)
+                conn.execute(
+                    "UPDATE claims SET status = 'RETRACTED', dag_epoch_commit = ? WHERE claim_id = ?",
+                    (epoch, claim_id),
+                )
+                # Roll back SUPERSEDED pointers on direct parents
+                parent_rows = conn.execute(
+                    "SELECT dst_claim_id FROM dag_edges WHERE src_claim_id = ? AND kind = 'SUPERSEDES'",
+                    (claim_id,),
+                ).fetchall()
+                for pr in parent_rows:
+                    conn.execute(
+                        "UPDATE claims SET status = 'VERIFIED_CLAIM' WHERE claim_id = ? AND status = 'SUPERSEDED'",
+                        (pr["dst_claim_id"],),
+                    )
+                # Forward traversal over DERIVES_FROM / COMPOSED_FROM (edge src derives from dst)
+                queue: deque[str] = deque([claim_id])
+                visited: set[str] = {claim_id}
+                while queue:
+                    curr = queue.popleft()
+                    child_rows = conn.execute(
+                        "SELECT src_claim_id FROM dag_edges WHERE dst_claim_id = ? AND kind IN ('DERIVES_FROM', 'COMPOSED_FROM')",
+                        (curr,),
+                    ).fetchall()
+                    for cr in child_rows:
+                        cid = cr["src_claim_id"]
+                        if cid not in visited:
+                            visited.add(cid)
+                            affected.append(cid)
+                            conn.execute(
+                                "UPDATE claims SET status = 'REBASING' WHERE claim_id = ? AND status = 'VERIFIED_CLAIM'",
+                                (cid,),
+                            )
+                            queue.append(cid)
+                delta = self._emit_outbox(
+                    conn,
+                    epoch,
+                    "RETRACTION_CASCADE",
+                    root["topic_id"],
+                    {"retracted_claim_id": claim_id, "reason": reason, "affected_descendants": affected},
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self._notify_subscribers(delta)
+        return affected
+
+    # =========================================================================
+    # Counterfactual-Safe Retrieval Plane (Invariant I6 / Section 5.1)
+    # =========================================================================
+
+    def build_charter_context(
+        self,
+        baseline_id: str,
+        contract_id: str,
+        active_assumption_hashes: set[str] | frozenset[str],
+        bottleneck_vec: Sequence[float],
+        prompt_window_tokens: int = 16000,
+        c_ref_usd: float = 100.0,
+    ) -> list[CounterfactualPrior]:
+        """Retrieve assumption-filtered FALSIFIED_PATH priors strictly capped at min(15% window, 2400 tokens)."""
+        token_cap = min(int(prompt_window_tokens * 0.15), 2400)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.*
+                FROM claims c
+                WHERE c.status = 'FALSIFIED_PATH'
+                  AND c.contract_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dag_edges e
+                      WHERE e.src_claim_id = c.claim_id AND e.kind = 'INVALIDATED_BY'
+                  )
+                """,
+                (contract_id,),
+            ).fetchall()
+
+        scored: list[CounterfactualPrior] = []
+        active_set = set(active_assumption_hashes)
+        for r in rows:
+            claim = self._row_to_claim(r)
+            # Logical Applicability Filter: Assump(f) subseteq A_charter
+            if not set(claim.assumption_hashes).issubset(active_set):
+                continue
+            cos = max(0.0, cosine_similarity(bottleneck_vec, claim.bottleneck_vec))
+            same_base = 1.0 if claim.target_baseline_id == baseline_id else 0.0
+            cost_f = float(claim.statistics.get("cost_usd", 1.0))
+            cost_term = min(1.0, math.log1p(max(0.0, cost_f)) / math.log1p(c_ref_usd))
+            score = 0.50 * cos + 0.30 * same_base + 0.20 * cost_term
+
+            summary = str(claim.mechanism_spec.get("causal_hypothesis") or claim.mechanism_spec.get("summary") or "failed_mech")
+            summary_words = summary.split()[:30]  # <= 40 tokens
+            cs_lo = float(claim.statistics.get("cs_lo", claim.statistics.get("cs_lower", -1.0)))
+            cs_hi = float(claim.statistics.get("cs_hi", claim.statistics.get("cs_upper", 0.0)))
+            scored.append(
+                CounterfactualPrior(
+                    claim_id=claim.claim_id,
+                    mechanism_summary=" ".join(summary_words),
+                    failure_taxonomy=claim.failure_taxonomy,
+                    effect_cs_bounds=(cs_lo, cs_hi),
+                    reopen_condition=claim.reopen_trigger_hashes[:4],
+                    assumption_hashes=claim.assumption_hashes,
+                    score=score,
+                )
+            )
+
+        scored.sort(key=lambda p: p.score, reverse=True)
+        selected: list[CounterfactualPrior] = []
+        used_tokens = 0
+        for p in scored:
+            est_tokens = max(12, len(p.mechanism_summary) // 4 + len(p.failure_taxonomy) * 4 + 16)
+            if used_tokens + est_tokens > token_cap:
+                break
+            selected.append(p)
+            used_tokens += est_tokens
+        return selected
+
+    # =========================================================================
+    # Query Helpers & Serialization
+    # =========================================================================
+
+    def record_experiment_run(self, run: ExperimentRunRecord) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO experiment_runs (
+                        run_id, claim_id, contract_id, stage, artifact_hash, replicates_count,
+                        signed_metric_series_json, invariant_report_json, resource_telemetry_json,
+                        harness_signature, compute_cost_usd, executed_epoch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run.run_id,
+                        run.claim_id,
+                        run.contract_id,
+                        run.stage,
+                        run.artifact_hash,
+                        run.replicates_count,
+                        json.dumps(run.signed_metric_series),
+                        json.dumps(run.invariant_report),
+                        json.dumps(run.resource_telemetry),
+                        run.harness_signature,
+                        run.compute_cost_usd,
+                        run.executed_epoch,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_claim(self, claim_id: str) -> ClaimRecord | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
+            return self._row_to_claim(row) if row else None
+
+    def list_claims(
+        self,
+        topic_id: str | None = None,
+        status: EpistemicStatus | None = None,
+        vertical: DomainVertical | None = None,
+    ) -> list[ClaimRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if topic_id is not None:
+            clauses.append("topic_id = ?")
+            params.append(topic_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status.value)
+        if vertical is not None:
+            clauses.append("vertical = ?")
+            params.append(vertical.value)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(f"SELECT * FROM claims {where} ORDER BY dag_epoch_commit DESC", params).fetchall()
+            return [self._row_to_claim(r) for r in rows]
+
+    def get_superseding_claim(self, baseline_claim_id: str, after_epoch: int) -> ClaimRecord | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT c.*
+                FROM claims c
+                JOIN dag_edges e ON e.src_claim_id = c.claim_id
+                WHERE e.dst_claim_id = ?
+                  AND e.kind = 'SUPERSEDES'
+                  AND c.status = 'VERIFIED_CLAIM'
+                  AND c.dag_epoch_commit > ?
+                ORDER BY c.dag_epoch_commit DESC
+                LIMIT 1
+                """,
+                (baseline_claim_id, after_epoch),
+            ).fetchone()
+            return self._row_to_claim(row) if row else None
+
+    def find_claim_by_canonical_key(self, canonical_key: str) -> ClaimRecord | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM claims WHERE mechanism_canonical_key = ? ORDER BY dag_epoch_commit DESC LIMIT 1",
+                (canonical_key,),
+            ).fetchone()
+            return self._row_to_claim(row) if row else None
+
+    def list_edges(self, kind: EdgeKind | None = None) -> list[DagEdge]:
+        with self._lock, self._connect() as conn:
+            if kind is None:
+                rows = conn.execute("SELECT * FROM dag_edges").fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM dag_edges WHERE kind = ?", (kind.value,)).fetchall()
+            return [
+                DagEdge(
+                    edge_id=r["edge_id"],
+                    src_claim_id=r["src_claim_id"],
+                    dst_claim_id=r["dst_claim_id"],
+                    kind=EdgeKind(r["kind"]),
+                    metadata=json.loads(r["metadata_json"]),
+                    created_epoch=int(r["created_epoch"]),
+                )
+                for r in rows
+            ]
+
+    def fetch_outbox_deltas(self, after_epoch: int = 0) -> list[DagEpochDelta]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM dag_epoch_outbox WHERE dag_epoch > ? ORDER BY dag_epoch ASC", (after_epoch,)
+            ).fetchall()
+            return [
+                DagEpochDelta(
+                    dag_epoch=int(r["dag_epoch"]),
+                    event_type=r["event_type"],
+                    topic_id=r["topic_id"],
+                    payload=json.loads(r["payload_json"]),
+                    published=bool(r["published"]),
+                    created_at=float(r["created_at"]),
+                )
+                for r in rows
+            ]
+
+    def summary_stats(self) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            counts = {
+                r["status"]: int(r["cnt"])
+                for r in conn.execute("SELECT status, COUNT(*) as cnt FROM claims GROUP BY status")
+            }
+            topics = int(conn.execute("SELECT COUNT(*) as cnt FROM topic_clusters").fetchone()["cnt"])
+            edges = int(conn.execute("SELECT COUNT(*) as cnt FROM dag_edges").fetchone()["cnt"])
+            contracts = int(conn.execute("SELECT COUNT(*) as cnt FROM evaluation_contracts").fetchone()["cnt"])
+            return {
+                "dag_epoch": self.current_epoch(),
+                "topics": topics,
+                "contracts": contracts,
+                "edges": edges,
+                "claims_by_status": counts,
+                "total_claims": sum(counts.values()),
+            }
+
+    def _insert_claim_row(self, conn: sqlite3.Connection, claim: ClaimRecord) -> None:
+        conn.execute(
+            """
+            INSERT INTO claims (
+                claim_id, topic_id, vertical, status, contract_id, target_baseline_id,
+                source_layer0_work_id, source_span_ids_json, artifact_hash, manuscript_pdf_hash,
+                mechanism_canonical_key, bottleneck_vec_json, mechanism_vec_json, mechanism_spec_json,
+                ast_footprint_ops_json, assumption_hashes_json, statistics_json, ablation_attribution_json,
+                failure_taxonomy_json, reopen_trigger_hashes_json, dag_epoch_read, dag_epoch_commit,
+                verifier_key_id, verifier_signature, reproduction_divergence
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                claim.claim_id,
+                claim.topic_id,
+                claim.vertical.value,
+                claim.status.value,
+                claim.contract_id,
+                claim.target_baseline_id,
+                claim.source_layer0_work_id,
+                json.dumps(list(claim.source_span_ids)),
+                claim.artifact_hash,
+                claim.manuscript_pdf_hash,
+                claim.mechanism_canonical_key,
+                json.dumps(claim.bottleneck_vec),
+                json.dumps(claim.mechanism_vec),
+                json.dumps(claim.mechanism_spec),
+                json.dumps(claim.ast_footprint_ops),
+                json.dumps(list(claim.assumption_hashes)),
+                json.dumps(claim.statistics),
+                json.dumps(claim.ablation_attribution) if claim.ablation_attribution is not None else None,
+                json.dumps(list(claim.failure_taxonomy)),
+                json.dumps(list(claim.reopen_trigger_hashes)),
+                claim.dag_epoch_read,
+                claim.dag_epoch_commit,
+                claim.verifier_key_id,
+                claim.verifier_signature,
+                claim.reproduction_divergence,
+            ),
+        )
+
+    @staticmethod
+    def _row_to_claim(r: sqlite3.Row) -> ClaimRecord:
+        return ClaimRecord(
+            claim_id=r["claim_id"],
+            topic_id=r["topic_id"],
+            vertical=DomainVertical(r["vertical"]),
+            status=EpistemicStatus(r["status"]),
+            contract_id=r["contract_id"],
+            target_baseline_id=r["target_baseline_id"],
+            source_layer0_work_id=r["source_layer0_work_id"],
+            source_span_ids=tuple(json.loads(r["source_span_ids_json"])),
+            artifact_hash=r["artifact_hash"],
+            manuscript_pdf_hash=r["manuscript_pdf_hash"],
+            mechanism_canonical_key=r["mechanism_canonical_key"],
+            bottleneck_vec=json.loads(r["bottleneck_vec_json"]),
+            mechanism_vec=json.loads(r["mechanism_vec_json"]),
+            mechanism_spec=json.loads(r["mechanism_spec_json"]),
+            ast_footprint_ops=json.loads(r["ast_footprint_ops_json"]),
+            assumption_hashes=tuple(json.loads(r["assumption_hashes_json"])),
+            statistics=json.loads(r["statistics_json"]),
+            ablation_attribution=json.loads(r["ablation_attribution_json"]) if r["ablation_attribution_json"] else None,
+            failure_taxonomy=tuple(json.loads(r["failure_taxonomy_json"])),
+            reopen_trigger_hashes=tuple(json.loads(r["reopen_trigger_hashes_json"])),
+            dag_epoch_read=int(r["dag_epoch_read"]),
+            dag_epoch_commit=int(r["dag_epoch_commit"]),
+            verifier_key_id=r["verifier_key_id"],
+            verifier_signature=r["verifier_signature"],
+            reproduction_divergence=r["reproduction_divergence"],
+        )
+
+    @staticmethod
+    def _row_to_contract(r: sqlite3.Row) -> EvaluationContract:
+        return EvaluationContract(
+            contract_id=r["contract_id"],
+            vertical=DomainVertical(r["vertical"]),
+            contract_version=int(r["contract_version"]),
+            harness_image_digest=r["harness_image_digest"],
+            subset_oracle_uri=r["subset_oracle_uri"],
+            sealed_oracle_shard_ref=r["sealed_oracle_shard_ref"],
+            oracle_root_artifact_hashes=tuple(json.loads(r["oracle_root_artifact_hashes_json"])),
+            primary_metric_spec=json.loads(r["primary_metric_spec_json"]),
+            rope_delta_min=float(r["rope_delta_min"]),
+            pareto_constraints=json.loads(r["pareto_constraints_json"]),
+            invariants_spec=json.loads(r["invariants_spec_json"]),
+            holdout_queries_used=int(r["holdout_queries_used"]),
+            holdout_query_budget=int(r["holdout_query_budget"]),
+            thresholdout_active=bool(r["thresholdout_active"]),
+            thresholdout_params=json.loads(r["thresholdout_params_json"]),
+            contract_status=r["contract_status"],
+            created_epoch=int(r["created_epoch"]),
+        )
+
+    @staticmethod
+    def _row_to_assumption(r: sqlite3.Row) -> AssumptionRecord:
+        return AssumptionRecord(
+            assumption_id=r["assumption_id"],
+            canonical_hash=r["canonical_hash"],
+            vertical=DomainVertical(r["vertical"]),
+            predicate_spec=json.loads(r["predicate_spec_json"]),
+            status=r["status"],
+            created_epoch=int(r["created_epoch"]),
+            invalidated_epoch=r["invalidated_epoch"],
+            invalidating_claim_id=r["invalidating_claim_id"],
+        )

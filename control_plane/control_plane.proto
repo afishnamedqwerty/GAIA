@@ -1,0 +1,99 @@
+syntax = "proto3";
+package swarm.controlplane.v1;
+
+service MetaControllerService {
+  rpc UpsertHumanDirective(HumanDirectiveRequest) returns (HumanDirectiveResponse);
+  rpc SyncOrchestratorEpoch(OrchestratorHeartbeat) returns (EpochAllocationDirective);
+  rpc RequestOracleShardRotation(OracleRotationRequest) returns (OracleRotationAck);
+}
+
+service AntiDuplicationService {
+  rpc EvaluateAndAcquireLease(LeaseProposalRequest) returns (LeaseProposalResponse);
+  rpc RenewLeaseHeartbeat(LeaseHeartbeatRequest) returns (LeaseHeartbeatResponse);
+  rpc ReleaseLease(LeaseReleaseRequest) returns (LeaseReleaseResponse);
+}
+
+service CategoryOrchestratorService {
+  rpc ProposeSiblingCharter(SiblingCharterProposal) returns (SiblingProposalAck);
+  rpc EnqueueVariantArm(VariantArmProposal) returns (VariantArmAck);
+}
+
+message HumanDirectiveRequest {
+  string directive_id = 1;
+  string operator_id = 2;
+  string target_node_id = 3;
+  double boost_weight = 4;
+  bool hard_mute = 5;
+  uint32 half_life_hours = 6;
+  string rationale = 7;
+}
+message HumanDirectiveResponse { bool accepted = 1; uint64 applied_control_epoch = 2; double post_push_potential_phi = 3; }
+
+message OrchestratorHeartbeat {
+  string orchestrator_id = 1;
+  uint64 ownership_epoch = 2;
+  string vertical = 3;
+  uint32 active_scout_leases = 4;
+  uint32 active_finisher_leases = 5;
+  double finisher_queue_ncu_hours = 6;
+  double semantic_diameter_p90 = 7;
+  double ncu_spent_last_epoch = 8;
+  double realized_yield_score = 9;
+}
+
+message EpochAllocationDirective {
+  uint64 control_epoch = 1;
+  double granted_ncu_budget = 2;
+  double fdr_coupling_multiplier = 3;
+  map<string, double> topic_phi_map = 4;
+  string topology_command = 5;
+  repeated string topics_to_transfer = 6;
+}
+
+message OracleRotationRequest { string contract_id = 1; string reason = 2; }
+message OracleRotationAck { bool queued = 1; }
+
+message LeaseProposalRequest {
+  string orchestrator_id = 1;
+  uint64 ownership_epoch = 2;
+  string vertical = 3;
+  string requested_mode = 4;
+  string target_baseline_claim_id = 5;
+  string evaluation_contract_id = 6;
+  uint64 dag_epoch_read = 7;
+  bytes mechanism_canonical_key = 8;
+  repeated float bottleneck_vec = 9;
+  repeated float mechanism_vec = 10;
+  string mechanism_spec_json = 11;
+  repeated bytes active_assumption_hashes = 12;
+  string reopen_witness_claim_id = 13;
+  bytes scout_checkpoint_hash = 14;
+}
+
+message LeaseProposalResponse {
+  enum Verdict {
+    VERDICT_UNSPECIFIED = 0;
+    ALLOW_ORTHOGONAL = 1;
+    ALLOW_REOPEN = 2;
+    DEDUP_KILL = 3;
+    MERGE_VARIANT = 4;
+    REJECT_STALE_OWNERSHIP = 5;
+    REJECT_ORACLE_CYCLE = 6;
+    REJECT_ORACLE_EXHAUSTED = 7;
+  }
+  Verdict verdict = 1;
+  string lease_id = 2;
+  uint64 fencing_token = 3;
+  string colliding_entity_id = 4;
+  string adjudicator_rationale = 5;
+  uint32 resolved_at_tier = 6;
+}
+
+message LeaseHeartbeatRequest { string lease_id = 1; uint64 fencing_token = 2; }
+message LeaseHeartbeatResponse { bool valid = 1; }
+message LeaseReleaseRequest { string lease_id = 1; uint64 fencing_token = 2; }
+message LeaseReleaseResponse { bool released = 1; }
+message SiblingCharterProposal { string topic_id = 1; string parent_charter_id = 2; string spec_json = 3; }
+message SiblingProposalAck { bool accepted = 1; }
+message VariantArmProposal { string finisher_lease_id = 1; string variant_json = 2; }
+message VariantArmAck { bool enqueued = 1; }

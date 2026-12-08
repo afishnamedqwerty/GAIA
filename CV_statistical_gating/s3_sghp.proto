@@ -1,0 +1,78 @@
+syntax = "proto3";
+package swarm.s3.v1;
+
+service StatisticalGatingService {
+  rpc EvaluateIncrementalGate(IncrementalGateRequest) returns (GateDecisionResponse);
+  rpc CertifyVerifierVerdict(VerifierCertificationRequest) returns (SignedVerdictAttestation);
+  rpc RecordClaimRetraction(RetractionRequest) returns (LedgerStatusResponse);
+}
+
+message SignedMetricSeries {
+  string run_id = 1;
+  string charter_id = 2;
+  string contract_id = 3;
+  string stage = 4;
+  repeated double paired_deltas = 5;
+  repeated double surrogate_deltas = 6;
+  double surrogate_indep_mean = 7;
+  repeated double plate_z_primes = 8;
+  map<string, double> resource_metrics = 9;
+  bool all_invariants_passed = 10;
+  repeated string failed_invariants = 11;
+  bytes harness_ed25519_sig = 12;
+}
+
+message IncrementalGateRequest {
+  string charter_id = 1;
+  string contract_id = 2;
+  string vertical = 3;
+  string stage = 4;
+  uint32 refinement_round = 5;
+  double cumulative_spend_credits = 6;
+  double estimated_next_round_cost = 7;
+  double max_charter_budget = 8;
+  double topic_priority_phi = 9;
+  SignedMetricSeries primary_series = 10;
+  SignedMetricSeries ood_series = 11;
+  repeated AblationSeries ablations = 12;
+}
+
+message AblationSeries { string component_id = 1; SignedMetricSeries series = 2; }
+
+message GateDecisionResponse {
+  string verdict = 1;
+  double log_e_efficacy = 2;
+  double log_e_futility = 3;
+  double cs_lower = 4;
+  double cs_upper = 5;
+  double contraction_efficiency_eta = 6;
+  double evoi_per_credit = 7;
+  repeated string components_to_prune = 8;
+  repeated string diagnostic_codes = 9;
+  bytes s3_signature = 10;
+}
+
+message VerifierCertificationRequest {
+  string charter_id = 1;
+  string contract_id = 2;
+  string vertical = 3;
+  bytes candidate_artifact_hash = 4;
+  double finisher_reported_mean = 5;
+  double finisher_reported_se = 6;
+  SignedMetricSeries sealed_primary_series = 7;
+  SignedMetricSeries sealed_ood_series = 8;
+  repeated AblationSeries sealed_ablations = 9;
+}
+
+message SignedVerdictAttestation {
+  string verdict_id = 1;
+  string verdict = 2;
+  uint64 elond_test_index_k = 3;
+  double elond_alpha_k = 4;
+  bool pareto_supersedes_baseline = 5;
+  double reproduction_divergence = 6;
+  bytes s3_enclave_ed25519_sig = 7;
+}
+
+message RetractionRequest { string vertical = 1; string claim_id = 2; }
+message LedgerStatusResponse { string vertical = 1; uint64 verified_discoveries_r = 2; uint64 retracted_count = 3; }
