@@ -6,7 +6,7 @@ import math
 import time
 import uuid
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntEnum
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -59,7 +59,23 @@ class PlacementStatus(str, Enum):
     LEASED = "LEASED"
     WAITING_FOR_CAPABILITY = "WAITING_FOR_CAPABILITY"
     WAITING_FOR_CAPACITY = "WAITING_FOR_CAPACITY"
+    WAITING_FOR_EXTERNAL_DEVICE = "WAITING_FOR_EXTERNAL_DEVICE"
     OPERATIONAL_BLOCKED = "OPERATIONAL_BLOCKED"
+
+
+class ElasticityClass(str, Enum):
+    """3-class DSec-style compute elasticity taxonomy separating fungible GPUs, physical/lab gear, and sealed verifiers."""
+    FUNGIBLE_ELASTIC = "FUNGIBLE_ELASTIC"
+    NON_FUNGIBLE_EXCLUSIVE = "NON_FUNGIBLE_EXCLUSIVE"
+    SEALED_ONLY = "SEALED_ONLY"
+
+
+class StagePriority(IntEnum):
+    """Strict preemption priority hierarchy (lower int = higher priority)."""
+    P1_SEALED_VERIFY = 1
+    P2_FINISHER_OR_FLOOR = 2
+    P3_NORMAL_SCOUT = 3
+    P4_BACKFILL_SCOUT = 4
 
 
 class DomainVertical(str, Enum):
@@ -438,6 +454,15 @@ class CapabilityProfile:
     last_heartbeat: float = field(default_factory=time.time)
     ttl_s: float = 120.0
     ready: bool = True
+    elasticity_class: ElasticityClass = ElasticityClass.FUNGIBLE_ELASTIC
+    gpu_count: int = 0
+    gpu_vram_mib: int = 0
+    free_gpus: int = 0
+    free_vram_mib: int = 0
+    exclusive_device_lock: bool = False
+    preemptible: bool = True
+    supports_replicate_fanout: bool = True
+    role_mode: str = "EXEC_WORKER"  # EXEC_WORKER | LLM_INFERENCE | HYBRID_SHIFT | DEDICATED_LAB | SEALED_VERIFIER
 
 
 @dataclass
@@ -459,6 +484,14 @@ class CapabilityRequirement:
     allowed_evidence_modes: tuple[str, ...] = ()
     is_auxiliary: bool = False
     auxiliary_operation: str = ""
+    priority: int = int(StagePriority.P3_NORMAL_SCOUT)
+    required_gpus: int = 0
+    required_vram_mib: int = 0
+    allow_preemption: bool = False
+    preemptible_job: bool = False
+    required_elasticity_class: ElasticityClass | None = None
+    orchestrator_id: str = ""
+    topic_id: str = ""
 
 
 @dataclass
@@ -476,6 +509,12 @@ class PlacementDecision:
     key_version: int = 1
     missing_categories: tuple[str, ...] = ()
     reason: str = ""
+    elasticity_class: str = ElasticityClass.FUNGIBLE_ELASTIC.value
+    preempted_reservations: tuple[str, ...] = ()
+    preempted_attempt_ids: tuple[str, ...] = ()
+    preempted_execution_ids: tuple[str, ...] = ()
+    allocated_gpus: int = 0
+    allocated_vram_mib: int = 0
 
 
 @dataclass

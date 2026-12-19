@@ -38,6 +38,7 @@ from GAIA_engine.models import (
     DomainVertical,
     Ed25519KeyPair,
     EdgeKind,
+    ElasticityClass,
     EpistemicStatus,
     EvaluationContract,
     EvidenceClass,
@@ -47,6 +48,7 @@ from GAIA_engine.models import (
     OracleExhaustedError,
     PlacementStatus,
     SourceOrigin,
+    StagePriority,
     StaleFencingTokenError,
     TopicAdmissionState,
     TopicCluster,
@@ -1477,3 +1479,477 @@ def test_revision_vertical_specific_harness_installer_and_strict_startup(tmp_pat
     )
     assert p_strict.returncode == 2
     assert "PRODUCTION_STRICT_ERROR" in p_strict.stderr
+
+
+def test_elastic_three_class_isolation_preemption_and_non_poisoning(tmp_path: Path):
+    """Verify Class A P4 preemption, Class B exclusive non-preemption, Class C sealed isolation, and NIG/e-LOND non-poisoning."""
+    layer0 = Layer0Lakehouse(tmp_path / "l0")
+    dag = EpistemicDAG(tmp_path / "dag.sqlite")
+    leases = LeaseManager(dag)
+    stat_gate = StatisticalGatingEngine(dag=dag)
+    gmc = GlobalMetaController(
+        dag=dag,
+        layer0=layer0,
+        leases=leases,
+        fdr_alpha_lookup=stat_gate.elond.peek_current_alpha,
+    )
+
+    # Enroll Class A (Fungible Elastic GPUs), Class B (Dedicated Exclusive Wet-Lab), Class C (Air-Gapped Sealed Verifier)
+    gmc.register_harness_node(
+        harness_id="ml_gpu_a",
+        endpoint_url="http://10.0.1.10:8765",
+        verticals=["ML_AI_SYSTEMS"],
+        trust_tier="UNTRUSTED_WORKER",
+        evidence_modes={"ML_AI_SYSTEMS": "MEASURED_REAL"},
+        elasticity_class=ElasticityClass.FUNGIBLE_ELASTIC,
+        gpu_count=2,
+        gpu_vram_mib=163840,
+        max_concurrency=2,
+    )
+    gmc.register_harness_node(
+        harness_id="bio_wetlab_b",
+        endpoint_url="http://10.0.2.20:8765",
+        verticals=["COMP_BIO_WETLAB"],
+        trust_tier="UNTRUSTED_WORKER",
+        evidence_modes={"COMP_BIO_WETLAB": "MEASURED_REAL"},
+        elasticity_class=ElasticityClass.NON_FUNGIBLE_EXCLUSIVE,
+        exclusive_device_lock=True,
+        max_concurrency=1,
+    )
+    gmc.register_harness_node(
+        harness_id="sealed_verif_c",
+        endpoint_url="http://10.0.9.90:8765",
+        verticals=["ML_AI_SYSTEMS"],
+        trust_tier="SEALED_VERIFIER",
+        evidence_modes={"ML_AI_SYSTEMS": "MEASURED_REAL"},
+        gpu_count=1,
+        gpu_vram_mib=81920,
+        max_concurrency=1,
+    )
+
+    # 1. Fill Class A host with two P4 preemptible backfill Scouts (1 GPU each)
+    p4_a = gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ML_AI_SYSTEMS,
+            trust_tier="UNTRUSTED_WORKER",
+            stage="SUBSET",
+            priority=int(StagePriority.P4_BACKFILL_SCOUT),
+            preemptible_job=True,
+            required_gpus=1,
+            required_vram_mib=40960,
+            require_measured=True,
+        ),
+        attempt_id="att_p4_scout_1",
+        reserve_capacity=True,
+    )
+    p4_b = gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ML_AI_SYSTEMS,
+            trust_tier="UNTRUSTED_WORKER",
+            stage="SUBSET",
+            priority=int(StagePriority.P4_BACKFILL_SCOUT),
+            preemptible_job=True,
+            required_gpus=1,
+            required_vram_mib=40960,
+            require_measured=True,
+        ),
+        attempt_id="att_p4_scout_2",
+        reserve_capacity=True,
+    )
+    assert p4_a.status == PlacementStatus.LEASED
+    assert p4_b.status == PlacementStatus.LEASED
+    assert dag.get_host_utilization("ml_gpu_a")["gpus_reserved"] == 2
+
+    # Without allow_preemption, a P3 job waits for capacity
+    p3_blocked = gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ML_AI_SYSTEMS,
+            trust_tier="UNTRUSTED_WORKER",
+            stage="SUBSET",
+            priority=int(StagePriority.P3_NORMAL_SCOUT),
+            allow_preemption=False,
+            required_gpus=1,
+            require_measured=True,
+        ),
+        reserve_capacity=True,
+    )
+    assert p3_blocked.status == PlacementStatus.WAITING_FOR_CAPACITY
+
+    # With allow_preemption=True, a P2 Finisher atomically evicts 1 P4 victim and takes the GPU!
+    p2_fin = gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ML_AI_SYSTEMS,
+            trust_tier="UNTRUSTED_WORKER",
+            stage="FULL_SET",
+            priority=int(StagePriority.P2_FINISHER_OR_FLOOR),
+            allow_preemption=True,
+            required_gpus=1,
+            required_vram_mib=40960,
+            require_measured=True,
+        ),
+        attempt_id="att_p2_finisher_1",
+        reserve_capacity=True,
+    )
+    assert p2_fin.status == PlacementStatus.LEASED
+    assert p2_fin.harness_id == "ml_gpu_a"
+    assert len(p2_fin.preempted_reservations) == 1
+    assert p2_fin.preempted_attempt_ids == ("att_p4_scout_2",)  # Newest P4 victim evicted first
+    assert dag.get_host_utilization("ml_gpu_a")["gpus_reserved"] == 2
+
+    # 2. Class B NON_FUNGIBLE_EXCLUSIVE device lock: NEVER preempted even by P2 with allow_preemption=True!
+    bio_first = gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.COMP_BIO_WETLAB,
+            trust_tier="UNTRUSTED_WORKER",
+            stage="SUBSET",
+            priority=int(StagePriority.P4_BACKFILL_SCOUT),
+            preemptible_job=True,
+            require_measured=True,
+        ),
+        attempt_id="att_bio_plate_1",
+        reserve_capacity=True,
+    )
+    assert bio_first.status == PlacementStatus.LEASED
+    assert bio_first.elasticity_class == ElasticityClass.NON_FUNGIBLE_EXCLUSIVE.value
+
+    bio_second = gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.COMP_BIO_WETLAB,
+            trust_tier="UNTRUSTED_WORKER",
+            stage="FULL_SET",
+            priority=int(StagePriority.P2_FINISHER_OR_FLOOR),
+            allow_preemption=True,
+            require_measured=True,
+        ),
+        attempt_id="att_bio_plate_2",
+        reserve_capacity=True,
+    )
+    assert bio_second.status == PlacementStatus.WAITING_FOR_EXTERNAL_DEVICE
+    assert bio_second.preempted_reservations == ()
+
+    # 3. Class C SEALED_ONLY isolation: untrusted Finisher cannot spill onto sealed verifier even when Class A is full
+    p2_extra = gmc.place_stage_job(
+        CapabilityRequirement(
+            vertical=DomainVertical.ML_AI_SYSTEMS,
+            trust_tier="UNTRUSTED_WORKER",
+            stage="FULL_SET",
+            priority=int(StagePriority.P2_FINISHER_OR_FLOOR),
+            allow_preemption=False,
+            required_gpus=1,
+            require_measured=True,
+        ),
+        reserve_capacity=True,
+    )
+    assert p2_extra.status == PlacementStatus.WAITING_FOR_CAPACITY
+    assert dag.get_host_utilization("sealed_verif_c")["active_slots"] == 0
+
+    # 4. Preemption accounting & NIG / e-LOND non-poisoning guardrail
+    dag.upsert_topic_cluster(TopicCluster(topic_id="T_ML_ELASTIC", vertical=DomainVertical.ML_AI_SYSTEMS))
+    ml_co = gmc.spawn_orchestrator(DomainVertical.ML_AI_SYSTEMS, topics=["T_ML_ELASTIC"], initial_ncu_grant=100.0)
+    bal_before = gmc.ledger.balance(ml_co.orchestrator_id)
+    assert gmc.ledger.reserve_charter_credits(1, ml_co.orchestrator_id, "ch_p4_victim", DomainVertical.ML_AI_SYSTEMS, 20.0)
+    post_mu_before = gmc.posteriors[ml_co.orchestrator_id].mu
+    elond_k_before = stat_gate.elond.streams[DomainVertical.ML_AI_SYSTEMS].next_test_index_k
+
+    cp = gmc.elastic_scheduler.record_preemption(
+        control_epoch=1,
+        attempt_id="att_p4_scout_2",
+        charter_id="ch_p4_victim",
+        orchestrator_id=ml_co.orchestrator_id,
+        topic_id="T_ML_ELASTIC",
+        vertical=DomainVertical.ML_AI_SYSTEMS,
+        lease_id="lease_sc_victim",
+        fencing_token=101,
+        stage="SUBSET",
+        completed_replicates=2,
+        total_replicates=6,
+        partial_metric_series=(0.041, 0.045),
+        raw_ncu_spent=4.0,
+        preempted_by_attempt_id="att_p2_finisher_1",
+        apply_backfill_discount=True,
+    )
+    # 50% backfill discount => 2.0 NCU billed, 18.0 NCU refunded!
+    assert abs(cp.partial_ncu_spent - 2.0) < 1e-6
+    assert abs(cp.refunded_ncu - 18.0) < 1e-6
+    assert abs(gmc.ledger.balance(ml_co.orchestrator_id) - (bal_before - 2.0)) < 1e-6
+
+    # Requeued with exact SeedKDF resume offset (replicate_start_idx=2, remaining=4)
+    q_next = gmc.elastic_scheduler.pop_next_stage_work()
+    assert q_next is not None
+    assert q_next.charter_id == "ch_p4_victim"
+    assert q_next.replicate_start_idx == 2
+    assert q_next.replicates_remaining == 4
+    saved_cp = dag.get_branch_checkpoint("br_ch_p4_victim")
+    assert saved_cp is not None and saved_cp.stage_state == "PREEMPTED_CHECKPOINTED"
+
+    # Calling record_outcome with PREEMPTED_CHECKPOINTED leaves NIG rewards, falsified counts & e-LOND untouched!
+    ml_co.record_outcome(1, "lease_sc_victim", "ch_p4_victim", "PREEMPTED_CHECKPOINTED", ncu_spent=0.0)
+    assert ml_co.total_falsified_paths == 0
+    assert ml_co.total_stalled == 0
+    assert ml_co.epoch_fail_ig_rewards == 0.0
+    assert gmc.posteriors[ml_co.orchestrator_id].mu == post_mu_before
+    assert stat_gate.elond.streams[DomainVertical.ML_AI_SYSTEMS].next_test_index_k == elond_k_before
+
+
+def test_elastic_pid_gpu_shifting_class_b_parking_and_shi_malik_rebind(tmp_path: Path):
+    """Verify DSec PID->GPU role shifting, Class B async parking PID immunity, and Shi-Malik zero-downtime queue rebinding."""
+    layer0 = Layer0Lakehouse(tmp_path / "l0")
+    dag = EpistemicDAG(tmp_path / "dag.sqlite")
+    leases = LeaseManager(dag)
+    gmc = GlobalMetaController(dag=dag, layer0=layer0, leases=leases)
+
+    # Enroll 8 Class A GPUs (2x 4-GPU hosts), 1 Class B lab host, 1 Class C sealed GPU host
+    for idx in (1, 2):
+        gmc.register_harness_node(
+            harness_id=f"gpu_node_{idx}",
+            endpoint_url=f"http://10.1.0.{idx}:8765",
+            verticals=["ML_AI_SYSTEMS", "PHYSICS_MATERIALS_CHEM"],
+            trust_tier="UNTRUSTED_WORKER",
+            evidence_modes={"ML_AI_SYSTEMS": "MEASURED_REAL", "PHYSICS_MATERIALS_CHEM": "MEASURED_REAL"},
+            elasticity_class=ElasticityClass.FUNGIBLE_ELASTIC,
+            gpu_count=4,
+            gpu_vram_mib=327680,
+            max_concurrency=4,
+        )
+    gmc.register_harness_node(
+        harness_id="franka_lab_01",
+        endpoint_url="http://10.2.0.1:8765",
+        verticals=["COMP_BIO_WETLAB"],
+        trust_tier="UNTRUSTED_WORKER",
+        evidence_modes={"COMP_BIO_WETLAB": "MEASURED_REAL"},
+        elasticity_class=ElasticityClass.NON_FUNGIBLE_EXCLUSIVE,
+        exclusive_device_lock=True,
+        max_concurrency=1,
+    )
+    gmc.register_harness_node(
+        harness_id="sealed_verif_01",
+        endpoint_url="http://10.9.0.1:8765",
+        verticals=["ML_AI_SYSTEMS"],
+        trust_tier="SEALED_VERIFIER",
+        evidence_modes={"ML_AI_SYSTEMS": "MEASURED_REAL"},
+        gpu_count=2,
+        gpu_vram_mib=163840,
+        max_concurrency=2,
+    )
+
+    ml_topics = ["T_ML_A", "T_ML_B", "T_ML_C", "T_ML_D"]
+    for t in ml_topics:
+        dag.upsert_topic_cluster(TopicCluster(topic_id=t, vertical=DomainVertical.ML_AI_SYSTEMS))
+    dag.upsert_topic_cluster(TopicCluster(topic_id="T_BIO_ASSAY", vertical=DomainVertical.COMP_BIO_WETLAB))
+
+    ml_co = gmc.spawn_orchestrator(DomainVertical.ML_AI_SYSTEMS, topics=ml_topics, initial_ncu_grant=200.0)
+    bio_co = gmc.spawn_orchestrator(DomainVertical.COMP_BIO_WETLAB, topics=["T_BIO_ASSAY"], initial_ncu_grant=100.0)
+
+    # 1. Park 3 Class B wet-lab branches into a physical batch (capacity=3) -> consumes 0 Class A GPUs & does NOT depress PID!
+    for i in range(3):
+        batch = gmc.elastic_scheduler.park_for_external_device(
+            branch_id=f"br_bio_{i}",
+            charter_id=f"ch_bio_{i}",
+            orchestrator_id=bio_co.orchestrator_id,
+            topic_id="T_BIO_ASSAY",
+            vertical=DomainVertical.COMP_BIO_WETLAB,
+            profile_id="compbio-offline-qc",
+            lease_id=f"lease_bio_{i}",
+            fencing_token=200 + i,
+            candidate_artifact_hash=sha256_hex(f"bio_cand_{i}"),
+            protocol_payload=f"assay_plate_well_{i}",
+            batch_capacity=3,
+        )
+        bio_co.mark_branch_waiting_external_device(f"br_bio_{i}")
+
+    assert len(batch.items) == 3
+    bio_hb = bio_co.build_heartbeat()
+    assert bio_hb["parked_external_device_branches"] == 3
+    assert bio_hb["finisher_queue_ncu_hours"] == 0.0  # Physical wait excluded from Class A PID!
+    assert bio_co.pid.f_scout >= 0.30  # PID did NOT wind down from wet-lab wait!
+    dispatched_batches = gmc.elastic_scheduler.dispatch_ready_external_batches(DomainVertical.COMP_BIO_WETLAB)
+    assert len(dispatched_batches) == 1 and dispatched_batches[0].state == "DISPATCHED"
+    gmc.elastic_scheduler.complete_external_batch(dispatched_batches[0].batch_id)
+    assert gmc.elastic_scheduler.parked_external_count(bio_co.orchestrator_id) == 0
+
+    # 2. DSec PID-coupled GPU role shifting on Class A hosts (Class B and Class C stay completely isolated)
+    # Drive ML PID to high f_scout (empty Finisher queue -> shift more Class A GPUs to LLM inference)
+    for _ in range(15):
+        ml_co.pid.step(queue_hours=0.0, dt_s=60.0)
+    plan_idle_fin = gmc.compute_dsec_gpu_shift_plan()
+    assert plan_idle_fin.total_class_a_gpus == 8
+    assert plan_idle_fin.total_class_b_devices == 1
+    assert plan_idle_fin.total_class_c_sealed_gpus == 2
+    assert plan_idle_fin.target_llm_inference_gpus >= 3
+
+    # Now drive ML PID to low f_scout (heavy Finisher queue -> shift Class A GPUs to experiment workers!)
+    for _ in range(25):
+        ml_co.pid.step(queue_hours=8.0, dt_s=60.0)
+    plan_busy_fin = gmc.compute_dsec_gpu_shift_plan()
+    assert plan_busy_fin.aggregate_pid_f_scout < plan_idle_fin.aggregate_pid_f_scout
+    assert plan_busy_fin.target_experiment_worker_gpus > plan_idle_fin.target_experiment_worker_gpus
+    assert plan_busy_fin.target_llm_inference_gpus >= 1  # Non-zero inference floor preserved
+
+    # 3. Shi-Malik zero-downtime spectral split + elastic queue ownership rebinding
+    for i, tid in enumerate(ml_topics):
+        gmc.elastic_scheduler.enqueue_stage_work(
+            charter_id=f"ch_q_{i}",
+            topic_id=tid,
+            vertical=DomainVertical.ML_AI_SYSTEMS,
+            stage="SUBSET",
+            orchestrator_id=ml_co.orchestrator_id,
+            ownership_epoch=ml_co.ownership_epoch,
+            lease_id=f"lease_q_{i}",
+            fencing_token=300 + i,
+            priority=int(StagePriority.P3_NORMAL_SCOUT),
+        )
+    split_info = gmc.execute_zero_downtime_split(ml_co.orchestrator_id)
+    assert split_info is not None
+    new_oid = split_info["new_orchestrator"]
+    transferred = set(split_info["transferred_topics"])
+    assert len(transferred) >= 1
+    assert split_info["rebound_queued_jobs"] == len(transferred)
+    queued_after = gmc.elastic_scheduler.peek_queue()
+    assert len(queued_after) == 4  # Zero dropped queued items!
+    for item in queued_after:
+        if item.topic_id in transferred:
+            assert item.orchestrator_id == new_oid
+            assert item.ownership_epoch == gmc.orchestrators[new_oid].ownership_epoch
+        else:
+            assert item.orchestrator_id == ml_co.orchestrator_id
+
+
+def test_elastic_live_multi_worker_seedkdf_fanout_and_full_verified_commit(tmp_path: Path):
+    """End-to-end live multi-worker SeedKDF replicate fan-out across 2 remote Class A workers + 1 remote Class C Sealed Verifier."""
+    async def _run() -> None:
+        cluster = GAIASwarmCluster(
+            state_dir=tmp_path / "elastic_fanout_state",
+            allow_fixture_promotion=False,
+            enable_real_ml_executor=True,
+            auth_token="elastic_cluster_secret",
+        )
+        mc_server = MetaControllerHTTPServer(
+            cluster, host="127.0.0.1", port=18870, auth_token="elastic_cluster_secret"
+        )
+        mc_url = await mc_server.start()
+
+        # Two distinct Class A FUNGIBLE_ELASTIC remote workers (distinct ports & distinct Ed25519 keys)
+        worker_a = CrossVerticalExecutionHarness(
+            preflight_provider=RemoteClusterPreFlightClient(mc_url, auth_token="elastic_cluster_secret"),
+            enforce_leases=True,
+            executor_id="remote_elastic_worker_a",
+            trust_tier=TrustTier.UNTRUSTED_WORKER,
+            enable_real_ml_executor=True,
+            gpu_count=2,
+            gpu_vram_mib=163840,
+        )
+        worker_b = CrossVerticalExecutionHarness(
+            preflight_provider=RemoteClusterPreFlightClient(mc_url, auth_token="elastic_cluster_secret"),
+            enforce_leases=True,
+            executor_id="remote_elastic_worker_b",
+            trust_tier=TrustTier.UNTRUSTED_WORKER,
+            enable_real_ml_executor=True,
+            gpu_count=2,
+            gpu_vram_mib=163840,
+        )
+        # One distinct Class C SEALED_VERIFIER remote node
+        verifier_c = CrossVerticalExecutionHarness(
+            preflight_provider=RemoteClusterPreFlightClient(mc_url, auth_token="elastic_cluster_secret"),
+            enforce_leases=True,
+            executor_id="remote_sealed_verifier_c",
+            trust_tier=TrustTier.SEALED_VERIFIER,
+            enable_real_ml_executor=True,
+            gpu_count=1,
+            gpu_vram_mib=81920,
+        )
+        assert worker_a.attestor.keypair.public_bytes() != worker_b.attestor.keypair.public_bytes()
+        assert worker_a.attestor.keypair.public_bytes() != verifier_c.attestor.keypair.public_bytes()
+
+        srv_a = HarnessHTTPServer(worker_a, host="127.0.0.1", port=18861, auth_tokens={"elastic_cluster_secret": "worker"})
+        srv_b = HarnessHTTPServer(worker_b, host="127.0.0.1", port=18862, auth_tokens={"elastic_cluster_secret": "worker"})
+        srv_c = HarnessHTTPServer(verifier_c, host="127.0.0.1", port=18863, auth_tokens={"elastic_cluster_secret": "verifier"})
+        url_a = await srv_a.start()
+        url_b = await srv_b.start()
+        url_c = await srv_c.start()
+
+        try:
+            import aiohttp
+
+            hdrs = {"Authorization": "Bearer elastic_cluster_secret"}
+            async with aiohttp.ClientSession() as session:
+                for h_obj, ep in ((worker_a, url_a), (worker_b, url_b), (verifier_c, url_c)):
+                    tel = h_obj.telemetry_summary()
+                    async with session.post(
+                        f"{mc_url}/v1/harnesses/register",
+                        headers=hdrs,
+                        json={
+                            "harness_id": tel["executor_id"],
+                            "endpoint_url": ep,
+                            "verticals": ["ML_AI_SYSTEMS"],
+                            "trust_tier": tel["trust_tier"],
+                            "public_key_hex": tel["signer_public_key_hex"],
+                            "signer_key_id": tel["signer_key_id"],
+                            "evidence_modes": tel["adapters"],
+                            "elasticity_class": tel["elasticity_class"],
+                            "gpu_count": tel["gpu_count"],
+                            "gpu_vram_mib": tel["gpu_vram_mib"],
+                        },
+                    ) as resp:
+                        assert resp.status == 200
+
+                # Test availability heartbeat & /v1/elastic/status endpoint
+                async with session.post(
+                    f"{mc_url}/v1/harnesses/heartbeat",
+                    headers=hdrs,
+                    json={"harness_id": "remote_elastic_worker_a", "ready": True, "free_gpus": 2},
+                ) as resp:
+                    assert resp.status == 200
+                    assert (await resp.json())["ok"] is True
+
+                async with session.get(f"{mc_url}/v1/elastic/status") as resp:
+                    assert resp.status == 200
+                    el_status = await resp.json()
+                    assert el_status["dsec_gpu_shift_plan"]["total_class_a_gpus"] == 4
+                    assert el_status["dsec_gpu_shift_plan"]["total_class_c_sealed_gpus"] == 1
+
+                # Verify /v1/cancel enforces auth (403 unauthenticated, 200 authenticated)
+                async with session.post(f"{url_a}/v1/cancel", json={"execution_id": "run_dummy"}) as resp:
+                    assert resp.status == 403
+                async with session.post(
+                    f"{url_a}/v1/cancel", headers=hdrs, json={"execution_id": "run_dummy", "caller_role": "orchestrator"}
+                ) as resp:
+                    assert resp.status == 200
+                    assert (await resp.json())["cancelled"] is True
+
+            # Ingest corpus with real measured baseline reproduction
+            ingest = cluster.ingest_from_blob(ROOT / "storage_blob", materialize_top_n=1, auto_reproduce=True)
+            assert ingest["ingested_count"] == 6
+
+            cluster.gmc.run_control_epoch()
+            ml_co = next(co for co in cluster.gmc.orchestrators.values() if co.vertical == DomainVertical.ML_AI_SYSTEMS)
+            branch_res = await cluster.run_single_agent_pipeline(
+                ml_co,
+                custom_direction="Apply quadratic ridge interaction features with elastic multi-worker fanout",
+                topic_override="TOPIC_ML_ATTENTION",
+            )
+            assert branch_res["verdict"] == "VERIFIED_CLAIM"
+            assert branch_res["evidence_mode"] == EvidenceMode.MEASURED_REAL.value
+            assert branch_res["committed_claim_id"] is not None
+
+            # Confirm BOTH distinct Class A workers executed disjoint SeedKDF replicate chunks in parallel!
+            assert cluster.gmc.elastic_scheduler.snapshot()["total_fanout_dispatches"] >= 1
+            a_full = [r for r in worker_a._executions.values() if r.stage in ("FULL_SET", "ABLATION")]
+            b_full = [r for r in worker_b._executions.values() if r.stage in ("FULL_SET", "ABLATION")]
+            assert len(a_full) >= 1 and len(b_full) >= 1
+            # Confirm Class C Sealed Verifier executed VERIFIER_SEALED cleanly with zero untrusted jobs!
+            assert all(r.stage in ("VERIFIER_SEALED", "REBASE_HEAD_TO_HEAD") for r in verifier_c._executions.values())
+            assert len(verifier_c._executions) >= 1
+
+            # Verify cryptographic integrity & tamper rejection on fan-out merged runs!
+            assert len(cluster.harness_client._fanout_merged_runs) >= 1
+            m_run_id, (m_run, _chunks, m_sig) = next(iter(cluster.harness_client._fanout_merged_runs.items()))
+            assert cluster.harness_client.verify_signature(m_run_id, "mean_gain", f"{m_run.mean_gain:.4f}", m_sig) is True
+            assert cluster.harness_client.verify_signature(m_run_id, "mean_gain", "9.9999", m_sig) is False
+            assert cluster.harness_client.verify_signature(m_run_id, "mean_gain", f"{m_run.mean_gain:.4f}", "forged_sig") is False
+        finally:
+            await srv_c.stop()
+            await srv_b.stop()
+            await srv_a.stop()
+            await mc_server.stop()
+
+    asyncio.run(_run())

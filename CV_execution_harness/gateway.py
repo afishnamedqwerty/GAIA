@@ -15,6 +15,7 @@ import numpy as np
 from CV_execution_harness.contracts import (
     ClusterPreFlightInfo,
     DomainVertical,
+    ElasticityClass,
     EvidenceClass,
     EvidenceMode,
     HarnessRunResult,
@@ -207,6 +208,10 @@ class CrossVerticalExecutionHarness:
         enable_real_formal_executor: bool = False,
         profile_id: str = "",
         profile_version: int = 1,
+        elasticity_class: ElasticityClass | None = None,
+        gpu_count: int = 0,
+        gpu_vram_mib: int = 0,
+        exclusive_device_lock: bool = False,
     ):
         self.dag = dag
         self.leases = leases
@@ -218,6 +223,24 @@ class CrossVerticalExecutionHarness:
         self.trust_tier = trust_tier
         self.profile_id = profile_id
         self.profile_version = profile_version
+        self.elasticity_class = (
+            ElasticityClass.SEALED_ONLY
+            if trust_tier == TrustTier.SEALED_VERIFIER
+            else (
+                elasticity_class
+                or (
+                    ElasticityClass.NON_FUNGIBLE_EXCLUSIVE
+                    if exclusive_device_lock
+                    else ElasticityClass.FUNGIBLE_ELASTIC
+                )
+            )
+        )
+        self.gpu_count = max(0, int(gpu_count))
+        self.gpu_vram_mib = max(0, int(gpu_vram_mib))
+        self.exclusive_device_lock = bool(
+            exclusive_device_lock or self.elasticity_class == ElasticityClass.NON_FUNGIBLE_EXCLUSIVE
+        )
+        self._active_exec_count: int = 0
         self._lock = threading.RLock()
 
         all_adapters: dict[DomainVertical, VerticalAdapterV1] = {
@@ -391,26 +414,33 @@ class CrossVerticalExecutionHarness:
             return self._attest_and_store(rec)
 
         rec.state = "RUNNING"
+        with self._lock:
+            self._active_exec_count += 1
         observations: list[ReplicateObservation] = []
         raw_trace_lines = [f"executor={self.executor_id} mode={ev_mode} stage={stage} vertical={vertical.value} reps={replicates}"]
         seed_scope = f"{contract_id}:{experiment_salt}" if experiment_salt else contract_id
 
-        for idx in range(replicate_start_idx, replicate_start_idx + max(1, replicates)):
-            if exec_id in self._cancelled_ids:
-                rec.state = "PREEMPTED"
-                rec.status = HarnessStatus.QUOTA_EXCEEDED.value
-                rec.sanitized_trace = "PREEMPTED_BY_ORCHESTRATOR"
-                return self._attest_and_store(rec)
-            seed = self.seed_kdf.derive_seed(seed_scope, stage, idx)
-            try:
-                obs = adapter.execute_replicate(idx, seed, stage, payload_text, pf_ctx.baseline_reference)
-            except Exception as exc:
-                rec.state = "FAILED"
-                rec.status = HarnessStatus.RUNTIME_ERR.value
-                rec.sanitized_trace = DiagnosticSanitizer.sanitize(f"RUNTIME_ERR at rep {idx}: {exc}", stage)
-                return self._attest_and_store(rec)
-            observations.append(obs)
-            raw_trace_lines.append(f"rep={idx} delta={obs.paired_delta:.5f} fold={obs.batch_or_fold_id}")
+        try:
+            for idx in range(replicate_start_idx, replicate_start_idx + max(1, replicates)):
+                if exec_id in self._cancelled_ids:
+                    rec.observations = observations
+                    rec.state = "PREEMPTED"
+                    rec.status = HarnessStatus.QUOTA_EXCEEDED.value
+                    rec.sanitized_trace = f"PREEMPTED_BY_ORCHESTRATOR:completed={len(observations)}"
+                    return self._attest_and_store(rec)
+                seed = self.seed_kdf.derive_seed(seed_scope, stage, idx)
+                try:
+                    obs = adapter.execute_replicate(idx, seed, stage, payload_text, pf_ctx.baseline_reference)
+                except Exception as exc:
+                    rec.state = "FAILED"
+                    rec.status = HarnessStatus.RUNTIME_ERR.value
+                    rec.sanitized_trace = DiagnosticSanitizer.sanitize(f"RUNTIME_ERR at rep {idx}: {exc}", stage)
+                    return self._attest_and_store(rec)
+                observations.append(obs)
+                raw_trace_lines.append(f"rep={idx} delta={obs.paired_delta:.5f} fold={obs.batch_or_fold_id}")
+        finally:
+            with self._lock:
+                self._active_exec_count = max(0, self._active_exec_count - 1)
 
         rec.observations = observations
         rec.telemetry = adapter.collect_telemetry(stage, len(observations))
@@ -792,9 +822,16 @@ class CrossVerticalExecutionHarness:
 
     def telemetry_summary(self) -> dict[str, Any]:
         with self._lock:
+            free_gpus = max(0, self.gpu_count - self._active_exec_count) if self.gpu_count > 0 else 0
             return {
                 "executor_id": self.executor_id,
                 "trust_tier": self.trust_tier.value,
+                "elasticity_class": self.elasticity_class.value,
+                "exclusive_device_lock": self.exclusive_device_lock,
+                "gpu_count": self.gpu_count,
+                "gpu_vram_mib": self.gpu_vram_mib,
+                "free_gpus": free_gpus,
+                "active_executions": self._active_exec_count,
                 "ready": self.ready,
                 "total_executions": len(self._executions),
                 "total_ncu_consumed": round(self._total_ncu, 4),
@@ -1035,6 +1072,15 @@ class HarnessHTTPServer:
             )
             return web.json_response(self._serialize_run(run))
 
+        async def handle_cancel(req: Any) -> Any:
+            body = await req.json()
+            ok, _auth_role = self._authenticate_role(req, body)
+            if not ok:
+                return web.json_response({"error": "UNAUTHORIZED_CALLER_ROLE"}, status=403)
+            exec_id = str(body.get("execution_id", ""))
+            cancelled = self.harness.cancel_execution(exec_id) if exec_id else False
+            return web.json_response({"cancelled": cancelled, "execution_id": exec_id})
+
         async def handle_verify(req: Any) -> Any:
             body = await req.json()
             ok = self.harness.verify_signature(
@@ -1049,6 +1095,7 @@ class HarnessHTTPServer:
         app.router.add_get("/ready", handle_ready)
         app.router.add_post("/v1/execute", handle_execute)
         app.router.add_post("/v1/append_replicates", handle_append)
+        app.router.add_post("/v1/cancel", handle_cancel)
         app.router.add_post("/v1/verify_signature", handle_verify)
         app.router.add_post("/v1/chaos_canary", handle_canary)
         return app
@@ -1219,6 +1266,22 @@ class RemoteExecutionHarnessClient:
             ) as resp:
                 resp.raise_for_status()
                 return self._deserialize_and_verify(await resp.json())
+
+    async def cancel_execution_async(self, execution_id: str, caller_role: str = "orchestrator") -> bool:
+        import aiohttp
+
+        payload = {"execution_id": execution_id, "caller_role": caller_role}
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{self.base_url}/v1/cancel", json=payload, headers=self._headers(), timeout=10
+                ) as resp:
+                    if resp.status != 200:
+                        return False
+                    data = await resp.json()
+                    return bool(data.get("cancelled", False))
+        except Exception:
+            return False
 
     def verify_signature(self, run_id: str, metric_key: str, value: str, sig: str) -> bool:
         """Real local Ed25519 DSSE signature + metric value verification against pinned worker key."""

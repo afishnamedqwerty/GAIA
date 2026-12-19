@@ -9,6 +9,7 @@ from pathlib import Path
 
 from CV_execution_harness.contracts import (
     DomainVertical,
+    ElasticityClass,
     TrustTier,
     VERTICAL_ADAPTER_CATALOG,
     new_id,
@@ -100,6 +101,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--memory-mib", type=int, default=4096, help="Available memory envelope in MiB.")
     p.add_argument("--cpu-cores", type=int, default=4, help="Available CPU cores.")
     p.add_argument("--max-concurrency", type=int, default=4, help="Maximum concurrent executions.")
+    p.add_argument(
+        "--elasticity-class",
+        choices=[e.value for e in ElasticityClass],
+        default="",
+        help="Compute elasticity class: FUNGIBLE_ELASTIC (Class A), NON_FUNGIBLE_EXCLUSIVE (Class B), or SEALED_ONLY (Class C).",
+    )
+    p.add_argument("--gpu-count", type=int, default=0, help="Number of GPUs attached to this harness host.")
+    p.add_argument("--gpu-vram-mib", type=int, default=0, help="Total GPU VRAM in MiB across attached GPUs.")
+    p.add_argument(
+        "--exclusive-device-lock",
+        action="store_true",
+        help="Enforce exclusive non-preemptible device lock (Class B: Franka arm, wet-lab assay, bare-metal perf).",
+    )
     p.add_argument("--data-policy-id", default="public-benchmark-v1", help="Approved data access policy ID.")
     p.add_argument("--auth-token", default="", help="Bearer token (prefer --auth-token-file or GAIA_AUTH_TOKEN env var).")
     p.add_argument("--auth-token-file", default="", help="Path to file containing Bearer auth token.")
@@ -141,6 +155,7 @@ async def run_server(args: argparse.Namespace) -> None:
         if (cluster_url and args.enforce_remote_preflight)
         else None
     )
+    el_class = ElasticityClass(args.elasticity_class) if args.elasticity_class else None
     harness = CrossVerticalExecutionHarness(
         preflight_provider=preflight,
         enforce_leases=bool(args.enforce_remote_preflight),
@@ -151,6 +166,10 @@ async def run_server(args: argparse.Namespace) -> None:
         enable_real_formal_executor=real_formal,
         profile_id=args.capability_profile,
         profile_version=args.profile_version,
+        elasticity_class=el_class,
+        gpu_count=args.gpu_count,
+        gpu_vram_mib=args.gpu_vram_mib,
+        exclusive_device_lock=bool(args.exclusive_device_lock),
     )
 
     if args.print_capability_manifest:
@@ -158,6 +177,10 @@ async def run_server(args: argparse.Namespace) -> None:
         manifest = {
             "harness_id": harness_id,
             "trust_tier": trust_tier.value,
+            "elasticity_class": tel["elasticity_class"],
+            "exclusive_device_lock": tel["exclusive_device_lock"],
+            "gpu_count": tel["gpu_count"],
+            "gpu_vram_mib": tel["gpu_vram_mib"],
             "profile_id": args.capability_profile or (
                 VERTICAL_ADAPTER_CATALOG.get(args.verticals.strip().lower(), {}).get("default_profile_id", "multi-vertical-default")
             ),
@@ -230,6 +253,10 @@ async def run_server(args: argparse.Namespace) -> None:
         "cpu_cores": args.cpu_cores,
         "max_concurrency": args.max_concurrency,
         "data_policy_id": args.data_policy_id,
+        "elasticity_class": tel["elasticity_class"],
+        "gpu_count": tel["gpu_count"],
+        "gpu_vram_mib": tel["gpu_vram_mib"],
+        "exclusive_device_lock": tel["exclusive_device_lock"],
     }
     print(
         f"[GAIA-HARNESS] {harness_id} tier={trust_tier.value} bound={bound_url} advertise={advertise_url} "

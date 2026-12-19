@@ -50,6 +50,12 @@ class TrustTier(str, Enum):
     SEALED_VERIFIER = "SEALED_VERIFIER"
 
 
+class ElasticityClass(str, Enum):
+    FUNGIBLE_ELASTIC = "FUNGIBLE_ELASTIC"
+    NON_FUNGIBLE_EXCLUSIVE = "NON_FUNGIBLE_EXCLUSIVE"
+    SEALED_ONLY = "SEALED_ONLY"
+
+
 # Authoritative vertical adapter catalog used by vertical-specific installer, CLI & Docker builds
 VERTICAL_ADAPTER_CATALOG: dict[str, dict[str, Any]] = {
     "ml": {
@@ -58,6 +64,8 @@ VERTICAL_ADAPTER_CATALOG: dict[str, dict[str, Any]] = {
         "default_profile_id": "ml-python-benchmark",
         "adapter_version": "1.1.0",
         "supports_measured_real": True,
+        "default_elasticity_class": ElasticityClass.FUNGIBLE_ELASTIC.value,
+        "default_exclusive_device_lock": False,
         "description": "ML & AI Systems isolated Python/NumPy/GPU benchmark adapter",
     },
     "physics": {
@@ -66,6 +74,8 @@ VERTICAL_ADAPTER_CATALOG: dict[str, dict[str, Any]] = {
         "default_profile_id": "physics-sim-cv",
         "adapter_version": "1.0.0",
         "supports_measured_real": False,
+        "default_elasticity_class": ElasticityClass.FUNGIBLE_ELASTIC.value,
+        "default_exclusive_device_lock": False,
         "description": "Physics, Materials & Chemistry multi-fidelity control-variate adapter",
     },
     "bio": {
@@ -74,6 +84,8 @@ VERTICAL_ADAPTER_CATALOG: dict[str, dict[str, Any]] = {
         "default_profile_id": "compbio-offline-qc",
         "adapter_version": "1.0.0",
         "supports_measured_real": False,
+        "default_elasticity_class": ElasticityClass.NON_FUNGIBLE_EXCLUSIVE.value,
+        "default_exclusive_device_lock": True,
         "description": "Computational Biology offline assay QC & Z'-factor adapter (no unattended wet-lab dispatch)",
     },
     "systems": {
@@ -82,6 +94,8 @@ VERTICAL_ADAPTER_CATALOG: dict[str, dict[str, Any]] = {
         "default_profile_id": "systems-latency-benchmark",
         "adapter_version": "1.0.0",
         "supports_measured_real": False,
+        "default_elasticity_class": ElasticityClass.NON_FUNGIBLE_EXCLUSIVE.value,
+        "default_exclusive_device_lock": True,
         "description": "Algorithms & Distributed Systems latency/throughput/fuzzing adapter",
     },
     "formal": {
@@ -90,6 +104,8 @@ VERTICAL_ADAPTER_CATALOG: dict[str, dict[str, Any]] = {
         "default_profile_id": "lean-formal-checker",
         "adapter_version": "1.1.0",
         "supports_measured_real": True,
+        "default_elasticity_class": ElasticityClass.FUNGIBLE_ELASTIC.value,
+        "default_exclusive_device_lock": False,
         "description": "Formal Math & FormalGen Lean 4 / proof-certificate replay adapter",
     },
     "other": {
@@ -98,6 +114,8 @@ VERTICAL_ADAPTER_CATALOG: dict[str, dict[str, Any]] = {
         "default_profile_id": "other-empirical-sdk",
         "adapter_version": "1.0.0",
         "supports_measured_real": False,
+        "default_elasticity_class": ElasticityClass.FUNGIBLE_ELASTIC.value,
+        "default_exclusive_device_lock": False,
         "description": "Extensible VerticalAdapterV1 SDK for custom empirical domains",
     },
 }

@@ -319,7 +319,16 @@ class EpistemicDAG:
                     stage TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'RESERVED',
                     expires_at REAL NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 3,
+                    preemptible INTEGER NOT NULL DEFAULT 0,
+                    gpus_reserved INTEGER NOT NULL DEFAULT 0,
+                    vram_mib_reserved INTEGER NOT NULL DEFAULT 0,
+                    cpu_cores_reserved INTEGER NOT NULL DEFAULT 1,
+                    exclusive_lock INTEGER NOT NULL DEFAULT 0,
+                    execution_id TEXT,
+                    orchestrator_id TEXT,
+                    topic_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_cap_res_harness ON capacity_reservations (harness_id, status, expires_at);
 
@@ -377,6 +386,20 @@ class EpistemicDAG:
                     conn.execute(f"ALTER TABLE {tbl} ADD COLUMN evidence_class TEXT NOT NULL DEFAULT 'FIXTURE'")
                 if "provenance_json" not in cols:
                     conn.execute(f"ALTER TABLE {tbl} ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{{}}'")
+            cap_cols = {r["name"] for r in conn.execute("PRAGMA table_info(capacity_reservations)").fetchall()}
+            for col_name, col_ddl in (
+                ("priority", "INTEGER NOT NULL DEFAULT 3"),
+                ("preemptible", "INTEGER NOT NULL DEFAULT 0"),
+                ("gpus_reserved", "INTEGER NOT NULL DEFAULT 0"),
+                ("vram_mib_reserved", "INTEGER NOT NULL DEFAULT 0"),
+                ("cpu_cores_reserved", "INTEGER NOT NULL DEFAULT 1"),
+                ("exclusive_lock", "INTEGER NOT NULL DEFAULT 0"),
+                ("execution_id", "TEXT"),
+                ("orchestrator_id", "TEXT"),
+                ("topic_id", "TEXT"),
+            ):
+                if col_name not in cap_cols:
+                    conn.execute(f"ALTER TABLE capacity_reservations ADD COLUMN {col_name} {col_ddl}")
             tc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(topic_clusters)").fetchall()}
             if "topic_revision" not in tc_cols:
                 conn.execute("ALTER TABLE topic_clusters ADD COLUMN topic_revision INTEGER NOT NULL DEFAULT 1")
@@ -625,7 +648,56 @@ class EpistemicDAG:
         self, harness_id: str, profile_id: str, attempt_id: str, stage: str, max_concurrency: int, ttl_s: float = 300.0
     ) -> str | None:
         """Transactional capacity slot reservation honoring max_concurrency across concurrent schedulers."""
+        res_id, _ = self.reserve_elastic_capacity(
+            harness_id=harness_id,
+            profile_id=profile_id,
+            attempt_id=attempt_id,
+            stage=stage,
+            max_concurrency=max_concurrency,
+            ttl_s=ttl_s,
+        )
+        return res_id
+
+    def reserve_elastic_capacity(
+        self,
+        harness_id: str,
+        profile_id: str,
+        attempt_id: str,
+        stage: str,
+        max_concurrency: int,
+        ttl_s: float = 300.0,
+        priority: int = 3,
+        preemptible: bool = False,
+        allow_preemption: bool = False,
+        total_gpus: int = 0,
+        required_gpus: int = 0,
+        total_vram_mib: int = 0,
+        required_vram_mib: int = 0,
+        total_cpu_cores: int = 4,
+        required_cpu_cores: int = 0,
+        exclusive_device_lock: bool = False,
+        elasticity_class: str = "FUNGIBLE_ELASTIC",
+        orchestrator_id: str = "",
+        topic_id: str = "",
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        """Atomic host-level elastic resource reservation with strict priority preemption on Class A hosts.
+
+        Invariants:
+          - Class B (`NON_FUNGIBLE_EXCLUSIVE` / `exclusive_device_lock=True`) is NEVER preempted and enforces
+            strict mutual exclusion (`active_cnt == 0`) so wet-lab assays, robotics arms, and bare-metal perf
+            hosts never suffer noisy neighbors or mid-run eviction.
+          - Class C (`SEALED_ONLY`) is NEVER preempted by untrusted work.
+          - Class A (`FUNGIBLE_ELASTIC`) packs concurrent slots/GPUs/VRAM/CPUs and, when `allow_preemption=True`,
+            atomically evicts the minimal set of strictly lower-priority (`existing.priority > priority`)
+            preemptible (`preemptible = 1`) reservations (newest first to minimize wasted work).
+        """
         now = time.time()
+        req_gpus = max(0, int(required_gpus))
+        req_vram = max(0, int(required_vram_mib))
+        req_cpus = max(0, int(required_cpu_cores))
+        eff_max_conc = max(1, int(max_concurrency))
+        is_fungible = elasticity_class == "FUNGIBLE_ELASTIC" and not exclusive_device_lock
+
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -633,36 +705,186 @@ class EpistemicDAG:
                     "UPDATE capacity_reservations SET status = 'EXPIRED' WHERE status = 'RESERVED' AND expires_at < ?",
                     (now,),
                 )
-                active_cnt = int(
+                active_rows = conn.execute(
+                    """
+                    SELECT reservation_id, attempt_id, stage, priority, preemptible,
+                           gpus_reserved, vram_mib_reserved, cpu_cores_reserved,
+                           exclusive_lock, execution_id, orchestrator_id, topic_id, created_at
+                    FROM capacity_reservations
+                    WHERE harness_id = ? AND status = 'RESERVED'
+                    ORDER BY priority DESC, created_at DESC
+                    """,
+                    (harness_id,),
+                ).fetchall()
+
+                # Exclusive device lock: zero co-location and zero preemption
+                if exclusive_device_lock or any(int(r["exclusive_lock"]) == 1 for r in active_rows):
+                    if active_rows:
+                        conn.execute("COMMIT")
+                        return None, []
+                    if req_gpus > total_gpus or req_vram > total_vram_mib:
+                        conn.execute("COMMIT")
+                        return None, []
+                    res_id = new_id("cap")
                     conn.execute(
-                        "SELECT COUNT(*) AS c FROM capacity_reservations WHERE harness_id = ? AND status = 'RESERVED'",
-                        (harness_id,),
-                    ).fetchone()["c"]
-                )
-                if active_cnt >= max(1, max_concurrency):
+                        """
+                        INSERT INTO capacity_reservations
+                        (reservation_id, harness_id, profile_id, attempt_id, stage, status, expires_at, created_at,
+                         priority, preemptible, gpus_reserved, vram_mib_reserved, cpu_cores_reserved,
+                         exclusive_lock, orchestrator_id, topic_id)
+                        VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, 0, ?, ?, ?, 1, ?, ?)
+                        """,
+                        (
+                            res_id, harness_id, profile_id, attempt_id, stage, now + ttl_s, now,
+                            int(priority), req_gpus, req_vram, req_cpus, orchestrator_id, topic_id,
+                        ),
+                    )
                     conn.execute("COMMIT")
-                    return None
+                    return res_id, []
+
+                # Host static envelope checks
+                if (total_gpus > 0 and req_gpus > total_gpus) or (req_gpus > 0 and total_gpus <= 0):
+                    conn.execute("COMMIT")
+                    return None, []
+                if (total_vram_mib > 0 and req_vram > total_vram_mib) or (req_vram > 0 and total_vram_mib <= 0):
+                    conn.execute("COMMIT")
+                    return None, []
+                if total_cpu_cores > 0 and req_cpus > total_cpu_cores:
+                    conn.execute("COMMIT")
+                    return None, []
+
+                used_slots = len(active_rows)
+                used_gpus = sum(int(r["gpus_reserved"]) for r in active_rows)
+                used_vram = sum(int(r["vram_mib_reserved"]) for r in active_rows)
+                used_cpus = sum(int(r["cpu_cores_reserved"]) for r in active_rows)
+
+                def _fits(slots_u: int, gpus_u: int, vram_u: int, cpus_u: int) -> bool:
+                    if slots_u + 1 > eff_max_conc:
+                        return False
+                    if total_gpus > 0 and gpus_u + req_gpus > total_gpus:
+                        return False
+                    if total_vram_mib > 0 and vram_u + req_vram > total_vram_mib:
+                        return False
+                    if total_cpu_cores > 0 and req_cpus > 0 and cpus_u + req_cpus > total_cpu_cores:
+                        return False
+                    return True
+
+                evicted: list[dict[str, Any]] = []
+                if not _fits(used_slots, used_gpus, used_vram, used_cpus):
+                    if not (allow_preemption and is_fungible):
+                        conn.execute("COMMIT")
+                        return None, []
+                    # Select minimal victim set of strictly lower-priority preemptible jobs
+                    cur_slots, cur_gpus, cur_vram, cur_cpus = used_slots, used_gpus, used_vram, used_cpus
+                    victims: list[sqlite3.Row] = []
+                    for r in active_rows:
+                        if int(r["preemptible"]) != 1:
+                            continue
+                        if int(r["priority"]) <= int(priority):
+                            continue
+                        victims.append(r)
+                        cur_slots -= 1
+                        cur_gpus -= int(r["gpus_reserved"])
+                        cur_vram -= int(r["vram_mib_reserved"])
+                        cur_cpus -= int(r["cpu_cores_reserved"])
+                        if _fits(cur_slots, cur_gpus, cur_vram, cur_cpus):
+                            break
+                    if not _fits(cur_slots, cur_gpus, cur_vram, cur_cpus):
+                        conn.execute("COMMIT")
+                        return None, []
+                    for v in victims:
+                        conn.execute(
+                            "UPDATE capacity_reservations SET status = 'PREEMPTED' WHERE reservation_id = ?",
+                            (v["reservation_id"],),
+                        )
+                        evicted.append(
+                            {
+                                "reservation_id": v["reservation_id"],
+                                "attempt_id": v["attempt_id"],
+                                "execution_id": v["execution_id"] or "",
+                                "stage": v["stage"],
+                                "priority": int(v["priority"]),
+                                "orchestrator_id": v["orchestrator_id"] or "",
+                                "topic_id": v["topic_id"] or "",
+                            }
+                        )
+
                 res_id = new_id("cap")
+                eff_preemptible = 1 if (preemptible and is_fungible) else 0
                 conn.execute(
                     """
                     INSERT INTO capacity_reservations
-                    (reservation_id, harness_id, profile_id, attempt_id, stage, status, expires_at, created_at)
-                    VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?)
+                    (reservation_id, harness_id, profile_id, attempt_id, stage, status, expires_at, created_at,
+                     priority, preemptible, gpus_reserved, vram_mib_reserved, cpu_cores_reserved,
+                     exclusive_lock, orchestrator_id, topic_id)
+                    VALUES (?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
-                    (res_id, harness_id, profile_id, attempt_id, stage, now + ttl_s, now),
+                    (
+                        res_id, harness_id, profile_id, attempt_id, stage, now + ttl_s, now,
+                        int(priority), eff_preemptible, req_gpus, req_vram, req_cpus, orchestrator_id, topic_id,
+                    ),
                 )
                 conn.execute("COMMIT")
-                return res_id
+                return res_id, evicted
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+
+    def bind_reservation_execution(self, reservation_id: str, execution_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE capacity_reservations SET execution_id = ? WHERE reservation_id = ?",
+                    (execution_id, reservation_id),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_host_utilization(self, harness_id: str) -> dict[str, Any]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT priority, preemptible, gpus_reserved, vram_mib_reserved, cpu_cores_reserved, exclusive_lock
+                FROM capacity_reservations
+                WHERE harness_id = ? AND status = 'RESERVED' AND expires_at >= ?
+                """,
+                (harness_id, now),
+            ).fetchall()
+            return {
+                "harness_id": harness_id,
+                "active_slots": len(rows),
+                "preemptible_slots": sum(1 for r in rows if int(r["preemptible"]) == 1),
+                "gpus_reserved": sum(int(r["gpus_reserved"]) for r in rows),
+                "vram_mib_reserved": sum(int(r["vram_mib_reserved"]) for r in rows),
+                "cpu_cores_reserved": sum(int(r["cpu_cores_reserved"]) for r in rows),
+                "exclusive_locked": any(int(r["exclusive_lock"]) == 1 for r in rows),
+            }
+
+    def list_active_reservations(self, harness_id: str | None = None) -> list[dict[str, Any]]:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            if harness_id:
+                rows = conn.execute(
+                    "SELECT * FROM capacity_reservations WHERE harness_id = ? AND status = 'RESERVED' AND expires_at >= ?",
+                    (harness_id, now),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM capacity_reservations WHERE status = 'RESERVED' AND expires_at >= ?",
+                    (now,),
+                ).fetchall()
+            return [dict(r) for r in rows]
 
     def release_capacity_slot(self, reservation_id: str) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 conn.execute(
-                    "UPDATE capacity_reservations SET status = 'RELEASED' WHERE reservation_id = ?",
+                    "UPDATE capacity_reservations SET status = 'RELEASED' WHERE reservation_id = ? AND status = 'RESERVED'",
                     (reservation_id,),
                 )
                 conn.execute("COMMIT")

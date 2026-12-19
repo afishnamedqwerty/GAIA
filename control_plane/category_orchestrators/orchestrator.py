@@ -149,6 +149,7 @@ class CategoryOrchestrator:
         self.frozen_topics: set[str] = set()
         self.topic_phi_map: dict[str, float] = {}
         self.active_flights: dict[str, ActiveFlightLease] = {}
+        self.parked_external_device_branches: set[str] = set()  # WAITING_FOR_EXTERNAL_DEVICE (excluded from Class A PID!)
         self.sibling_proposals: list[dict[str, Any]] = []
         self.variant_arm_queues: dict[str, list[dict[str, Any]]] = {}  # finisher_lease_id -> variants
         self.rebase_queue: list[RebaseTask] = []
@@ -546,6 +547,15 @@ class CategoryOrchestrator:
             self.variant_arm_queues.setdefault(finisher_lease_id, []).append(variant_spec)
             return True
 
+    def mark_branch_waiting_external_device(self, branch_id: str) -> None:
+        """Track a Class B branch parked on physical hardware so it does not skew Class A PID queue_hours."""
+        with self._lock:
+            self.parked_external_device_branches.add(branch_id)
+
+    def clear_branch_waiting_external_device(self, branch_id: str) -> None:
+        with self._lock:
+            self.parked_external_device_branches.discard(branch_id)
+
     def record_outcome(
         self,
         control_epoch: int,
@@ -558,6 +568,11 @@ class CategoryOrchestrator:
         baseline_in_deg: int = 1,
     ) -> None:
         with self._lock:
+            # Guardrail: infrastructure preemption is NEVER a scientific failure and must NOT poison NIG TS or e-LOND!
+            if verdict == "PREEMPTED_CHECKPOINTED":
+                self.ledger.debit_execution(control_epoch, charter_id, ncu_spent, f"outcome:{verdict}")
+                self.ledger.settle_and_refund_charter(control_epoch, charter_id)
+                return
             self.active_flights.pop(lease_id, None)
             self.ledger.debit_execution(control_epoch, charter_id, ncu_spent, f"outcome:{verdict}")
             self.ledger.settle_and_refund_charter(control_epoch, charter_id)
@@ -576,9 +591,12 @@ class CategoryOrchestrator:
         with self._lock:
             scouts = sum(1 for f in self.active_flights.values() if f.mode == "SHARED_SCOUT")
             finishers = sum(1 for f in self.active_flights.values() if f.mode == "EXCLUSIVE_FINISHER")
+            parked_ext = len(self.parked_external_device_branches)
             vecs = [f.mechanism_vec for f in self.active_flights.values() if f.mechanism_vec]
             from control_plane.elastic_scaling_rule.scaling_engine import ElasticScalingEngine
             sem_diam = ElasticScalingEngine.semantic_diameter_p90(vecs)
+            # Guardrail: PID queue_hours counts ONLY executable Class A Finisher queue depth
+            # (excluding WAITING_FOR_EXTERNAL_DEVICE physical lab waits so incubators/robots never wind down f_scout!)
             queue_hr = len(self.rebase_queue) * 0.5 + len(self.sibling_proposals) * 0.25
             self.pid.step(queue_hr)
             return {
@@ -588,6 +606,7 @@ class CategoryOrchestrator:
                 "owned_topics": sorted(self.owned_topics),
                 "active_scout_leases": scouts,
                 "active_finisher_leases": finishers,
+                "parked_external_device_branches": parked_ext,
                 "pending_charters": len(self.sibling_proposals) + len(self.rebase_queue),
                 "finisher_queue_ncu_hours": queue_hr,
                 "semantic_diameter_p90": sem_diam,

@@ -15,8 +15,10 @@ from GAIA_engine.models import (
     CapabilityRequirement,
     CrossVerticalOwnershipError,
     DomainVertical,
+    ElasticityClass,
     PlacementDecision,
     PlacementStatus,
+    StagePriority,
     TopicAdmissionState,
     TopicCluster,
     canonical_json_bytes,
@@ -28,6 +30,10 @@ from GAIA_engine.world_DAG.epistemic_dag import EpistemicDAG
 from GAIA_engine.world_DAG.lease_manager import LeaseManager
 from control_plane.anti_duplication_engine.sds import SemanticDeduplicationService
 from control_plane.category_orchestrators.orchestrator import CategoryOrchestrator
+from control_plane.elastic_scaling_rule.elastic_scheduler import (
+    DSecGPUShiftPlan,
+    ElasticStageScheduler,
+)
 from control_plane.elastic_scaling_rule.scaling_engine import (
     ElasticScalingEngine,
     OrchestratorTopologyState,
@@ -100,6 +106,7 @@ class GlobalMetaController:
         self.ledger = CreditQuotaLedger(db_path=dag.db_path)
         self.potential_engine = PriorityPotentialEngine(dag=dag, layer0=layer0)
         self.scaling_engine = ElasticScalingEngine()
+        self.elastic_scheduler = ElasticStageScheduler(dag=dag, ledger=self.ledger)
         self.sds = SemanticDeduplicationService(
             dag=dag,
             lease_manager=leases,
@@ -506,8 +513,14 @@ class GlobalMetaController:
             splits_executed: list[dict[str, Any]] = []
             for oid, co in list(self.orchestrators.items()):
                 hb = co.build_heartbeat()
+                # Coordination load includes parked external-device branches (topic juggling pressure),
+                # while Tier-B PID queue_hours inside build_heartbeat strictly excludes them!
                 load_j = self.scaling_engine.compute_load(
-                    active_leases=hb["active_scout_leases"] + hb["active_finisher_leases"],
+                    active_leases=(
+                        hb["active_scout_leases"]
+                        + hb["active_finisher_leases"]
+                        + hb.get("parked_external_device_branches", 0)
+                    ),
                     pending_charters=hb["pending_charters"],
                     semantic_diam_p90=hb["semantic_diameter_p90"],
                 )
@@ -575,6 +588,9 @@ class GlobalMetaController:
             transferred_ncu = self.ledger.transfer_on_split(
                 self.control_epoch, source_orch_id, sibling.orchestrator_id, src_co.vertical, frac
             )
+            rebound_jobs = self.elastic_scheduler.rebind_on_spectral_split(
+                plan.transfer_topics, sibling.orchestrator_id, sibling.ownership_epoch
+            )
             src_co.frozen_topics.difference_update(plan.transfer_topics)
             self.topology_states[source_orch_id].state = "NOMINAL"
             self.topology_states[source_orch_id].high_load_ticks = 0
@@ -586,6 +602,7 @@ class GlobalMetaController:
                 "kept_topics": plan.keep_topics,
                 "transferred_topics": plan.transfer_topics,
                 "transferred_ncu": round(transferred_ncu, 3),
+                "rebound_queued_jobs": rebound_jobs,
                 "normalized_cut": plan.normalized_cut,
             }
 
@@ -606,6 +623,14 @@ class GlobalMetaController:
                 "endpoint_url": profile.endpoint_url,
                 "verticals": verts,
                 "trust_tier": profile.trust_tier,
+                "elasticity_class": profile.elasticity_class.value,
+                "gpu_count": profile.gpu_count,
+                "gpu_vram_mib": profile.gpu_vram_mib,
+                "free_gpus": profile.free_gpus,
+                "free_vram_mib": profile.free_vram_mib,
+                "exclusive_device_lock": profile.exclusive_device_lock,
+                "supports_replicate_fanout": profile.supports_replicate_fanout,
+                "role_mode": profile.role_mode,
                 "public_key_hex": profile.public_key_hex,
                 "signer_key_id": profile.signer_key_id,
                 "key_version": profile.key_version,
@@ -616,8 +641,15 @@ class GlobalMetaController:
             }
             return profile
 
-    def heartbeat_harness_node(self, harness_id: str, ready: bool = True, ttl_s: float | None = None) -> bool:
-        """Dynamic availability heartbeat ONLY — never confers new capabilities, trust tier, or signer keys."""
+    def heartbeat_harness_node(
+        self,
+        harness_id: str,
+        ready: bool = True,
+        ttl_s: float | None = None,
+        free_gpus: int | None = None,
+        free_vram_mib: int | None = None,
+    ) -> bool:
+        """Dynamic availability & free-resource heartbeat ONLY — never confers capabilities, trust tier, or signer keys."""
         now = time.time()
         with self._lock:
             found = False
@@ -627,11 +659,19 @@ class GlobalMetaController:
                     prof.ready = ready
                     if ttl_s is not None:
                         prof.ttl_s = ttl_s
+                    if free_gpus is not None:
+                        prof.free_gpus = max(0, min(prof.gpu_count, int(free_gpus)))
+                    if free_vram_mib is not None:
+                        prof.free_vram_mib = max(0, min(prof.gpu_vram_mib, int(free_vram_mib)))
                     found = True
             if harness_id in self.connected_harnesses:
                 self.connected_harnesses[harness_id]["last_heartbeat"] = now
                 eff_ttl = ttl_s if ttl_s is not None else 90.0
                 self.connected_harnesses[harness_id]["expires_at"] = now + eff_ttl
+                if free_gpus is not None:
+                    self.connected_harnesses[harness_id]["free_gpus"] = max(0, int(free_gpus))
+                if free_vram_mib is not None:
+                    self.connected_harnesses[harness_id]["free_vram_mib"] = max(0, int(free_vram_mib))
                 found = True
             return found
 
@@ -690,6 +730,13 @@ class GlobalMetaController:
         max_concurrency: int = 4,
         data_policy_id: str = "public-benchmark-v1",
         approved: bool = True,
+        elasticity_class: str | ElasticityClass | None = None,
+        gpu_count: int = 0,
+        gpu_vram_mib: int = 0,
+        exclusive_device_lock: bool | None = None,
+        preemptible: bool | None = None,
+        supports_replicate_fanout: bool | None = None,
+        role_mode: str = "",
     ) -> dict[str, Any]:
         """Register/enroll a harness node into the Capability-Indexed Fleet Registry.
 
@@ -725,11 +772,50 @@ class GlobalMetaController:
             for v_str in sorted(set(verticals)):
                 ev_m = ev_map.get(v_str, "SIMULATION_FIXTURE")
                 prof_id = profile_id or f"default-{v_str.lower()}"
+                vert_enum = DomainVertical(v_str)
+                # Resolve elasticity class & hard isolation defaults by trust tier and vertical
+                if trust_tier == "SEALED_VERIFIER":
+                    el_cls = ElasticityClass.SEALED_ONLY
+                elif elasticity_class is not None:
+                    el_cls = (
+                        elasticity_class
+                        if isinstance(elasticity_class, ElasticityClass)
+                        else ElasticityClass(str(elasticity_class))
+                    )
+                elif vert_enum in (DomainVertical.COMP_BIO_WETLAB, DomainVertical.ALGORITHMS_DISTRIBUTED_SYS) and exclusive_device_lock:
+                    el_cls = ElasticityClass.NON_FUNGIBLE_EXCLUSIVE
+                else:
+                    el_cls = ElasticityClass.FUNGIBLE_ELASTIC
+
+                eff_excl = (
+                    bool(exclusive_device_lock)
+                    if exclusive_device_lock is not None
+                    else (el_cls == ElasticityClass.NON_FUNGIBLE_EXCLUSIVE)
+                )
+                eff_preempt = (
+                    bool(preemptible)
+                    if preemptible is not None
+                    else (el_cls == ElasticityClass.FUNGIBLE_ELASTIC and not eff_excl)
+                )
+                if el_cls != ElasticityClass.FUNGIBLE_ELASTIC or eff_excl:
+                    eff_preempt = False
+                eff_fanout = (
+                    bool(supports_replicate_fanout)
+                    if supports_replicate_fanout is not None
+                    else (el_cls == ElasticityClass.FUNGIBLE_ELASTIC and not eff_excl)
+                )
+                if el_cls != ElasticityClass.FUNGIBLE_ELASTIC or eff_excl:
+                    eff_fanout = False
+                eff_role_mode = role_mode or (
+                    "SEALED_VERIFIER"
+                    if el_cls == ElasticityClass.SEALED_ONLY
+                    else ("DEDICATED_LAB" if el_cls == ElasticityClass.NON_FUNGIBLE_EXCLUSIVE else "EXEC_WORKER")
+                )
                 prof = CapabilityProfile(
                     harness_id=harness_id,
                     profile_id=prof_id,
                     profile_version=profile_version,
-                    vertical=DomainVertical(v_str),
+                    vertical=vert_enum,
                     trust_tier=trust_tier,
                     endpoint_url=endpoint_url,
                     adapter_version=adapter_version,
@@ -750,9 +836,80 @@ class GlobalMetaController:
                     last_heartbeat=now,
                     ttl_s=ttl_s,
                     ready=True,
+                    elasticity_class=el_cls,
+                    gpu_count=max(0, int(gpu_count)),
+                    gpu_vram_mib=max(0, int(gpu_vram_mib)),
+                    free_gpus=max(0, int(gpu_count)),
+                    free_vram_mib=max(0, int(gpu_vram_mib)),
+                    exclusive_device_lock=eff_excl,
+                    preemptible=eff_preempt,
+                    supports_replicate_fanout=eff_fanout,
+                    role_mode=eff_role_mode,
                 )
                 self.enroll_capability_profile(prof)
             return self.connected_harnesses[harness_id]
+
+    def _filter_eligible_profiles(self, req: CapabilityRequirement, now: float) -> tuple[list[CapabilityProfile], set[str]]:
+        """Phase 1 of 2-phase elastic placement: strict untouched hard capability & trust-tier predicates."""
+        eligible: list[CapabilityProfile] = []
+        missing: set[str] = set()
+        for prof in self.enrolled_profiles.values():
+            if prof.revoked or not prof.approved:
+                missing.add("approval_or_identity")
+                continue
+            if not prof.ready or (prof.last_heartbeat + prof.ttl_s) <= now:
+                missing.add("fresh_heartbeat_or_ready")
+                continue
+            if prof.vertical != req.vertical:
+                missing.add("vertical")
+                continue
+            if prof.trust_tier != req.trust_tier:
+                missing.add("trust_tier")
+                continue
+            if req.stage and req.stage not in prof.supported_stages:
+                missing.add("stage")
+                continue
+            if req.profile_id and (prof.profile_id != req.profile_id or prof.profile_version < req.min_profile_version):
+                missing.add("profile_id_or_version")
+                continue
+            if req.required_adapter_version and prof.adapter_version != req.required_adapter_version:
+                missing.add("adapter_version")
+                continue
+            if req.required_hardware_class and prof.hardware_class != req.required_hardware_class:
+                missing.add("hardware_class")
+                continue
+            if req.required_accelerator_class and prof.accelerator_class != req.required_accelerator_class:
+                missing.add("accelerator_class")
+                continue
+            if req.required_isolation_class and prof.isolation_class != req.required_isolation_class:
+                missing.add("isolation_class")
+                continue
+            if req.min_memory_mib > 0 and prof.memory_mib < req.min_memory_mib:
+                missing.add("memory_mib")
+                continue
+            if req.min_cpu_cores > 0 and prof.cpu_cores < req.min_cpu_cores:
+                missing.add("cpu_cores")
+                continue
+            if req.required_gpus > 0 and prof.gpu_count < req.required_gpus:
+                missing.add("gpu_count")
+                continue
+            if req.required_vram_mib > 0 and prof.gpu_vram_mib < req.required_vram_mib:
+                missing.add("gpu_vram_mib")
+                continue
+            if req.required_data_policy_id and prof.data_policy_id != req.required_data_policy_id:
+                missing.add("data_policy_id")
+                continue
+            if req.required_elasticity_class is not None and prof.elasticity_class != req.required_elasticity_class:
+                missing.add("elasticity_class")
+                continue
+            if req.require_measured and "MEASURED_REAL" not in prof.evidence_modes:
+                missing.add("measured_evidence_mode")
+                continue
+            if req.allowed_evidence_modes and not (set(prof.evidence_modes) & set(req.allowed_evidence_modes)):
+                missing.add("allowed_evidence_modes")
+                continue
+            eligible.append(prof)
+        return eligible, missing
 
     def place_stage_job(
         self,
@@ -761,7 +918,7 @@ class GlobalMetaController:
         reserve_capacity: bool = True,
         ttl_s: float = 300.0,
     ) -> PlacementDecision:
-        """Hard-filter capability placement with transactional capacity reservation (audit_revision.md §2.3 & §3.3)."""
+        """2-Phase Hard-Filter + Elastic Bin-Packing Placement with Atomic P4 Preemption (Class A only)."""
         now = time.time()
         att_id = attempt_id or new_id("att")
         req_digest = sha256_hex(
@@ -778,62 +935,15 @@ class GlobalMetaController:
                     "isolation_class": req.required_isolation_class,
                     "min_memory_mib": req.min_memory_mib,
                     "min_cpu_cores": req.min_cpu_cores,
+                    "required_gpus": req.required_gpus,
+                    "required_vram_mib": req.required_vram_mib,
                     "data_policy_id": req.required_data_policy_id,
                     "require_measured": req.require_measured,
                 }
             )
         )
         with self._lock:
-            eligible: list[CapabilityProfile] = []
-            missing: set[str] = set()
-            for prof in self.enrolled_profiles.values():
-                if prof.revoked or not prof.approved:
-                    missing.add("approval_or_identity")
-                    continue
-                if not prof.ready or (prof.last_heartbeat + prof.ttl_s) <= now:
-                    missing.add("fresh_heartbeat_or_ready")
-                    continue
-                if prof.vertical != req.vertical:
-                    missing.add("vertical")
-                    continue
-                if prof.trust_tier != req.trust_tier:
-                    missing.add("trust_tier")
-                    continue
-                if req.stage and req.stage not in prof.supported_stages:
-                    missing.add("stage")
-                    continue
-                if req.profile_id and (prof.profile_id != req.profile_id or prof.profile_version < req.min_profile_version):
-                    missing.add("profile_id_or_version")
-                    continue
-                if req.required_adapter_version and prof.adapter_version != req.required_adapter_version:
-                    missing.add("adapter_version")
-                    continue
-                if req.required_hardware_class and prof.hardware_class != req.required_hardware_class:
-                    missing.add("hardware_class")
-                    continue
-                if req.required_accelerator_class and prof.accelerator_class != req.required_accelerator_class:
-                    missing.add("accelerator_class")
-                    continue
-                if req.required_isolation_class and prof.isolation_class != req.required_isolation_class:
-                    missing.add("isolation_class")
-                    continue
-                if req.min_memory_mib > 0 and prof.memory_mib < req.min_memory_mib:
-                    missing.add("memory_mib")
-                    continue
-                if req.min_cpu_cores > 0 and prof.cpu_cores < req.min_cpu_cores:
-                    missing.add("cpu_cores")
-                    continue
-                if req.required_data_policy_id and prof.data_policy_id != req.required_data_policy_id:
-                    missing.add("data_policy_id")
-                    continue
-                if req.require_measured and "MEASURED_REAL" not in prof.evidence_modes:
-                    missing.add("measured_evidence_mode")
-                    continue
-                if req.allowed_evidence_modes and not (set(prof.evidence_modes) & set(req.allowed_evidence_modes)):
-                    missing.add("allowed_evidence_modes")
-                    continue
-                eligible.append(prof)
-
+            eligible, missing = self._filter_eligible_profiles(req, now)
             if not eligible:
                 return PlacementDecision(
                     status=PlacementStatus.WAITING_FOR_CAPABILITY,
@@ -843,10 +953,14 @@ class GlobalMetaController:
                     reason=f"No approved ready harness matches capability requirement for {req.vertical.value}/{req.trust_tier}/{req.stage}",
                 )
 
-            # Deterministic fair ranking: measured first, higher profile version, fresher heartbeat, harness_id tie-break
+            # Phase 2: Work-conserving elastic ranking inside eligible set:
+            # measured first -> most free capacity (avoiding needless preemption) -> profile version -> heartbeat -> harness_id
+            util_cache = {p.harness_id: self.dag.get_host_utilization(p.harness_id) for p in eligible}
             eligible.sort(
                 key=lambda p: (
                     1 if "MEASURED_REAL" in p.evidence_modes else 0,
+                    max(0, p.max_concurrency - util_cache[p.harness_id]["active_slots"]),
+                    max(0, p.gpu_count - util_cache[p.harness_id]["gpus_reserved"]),
                     p.profile_version,
                     p.last_heartbeat,
                     p.harness_id,
@@ -854,41 +968,189 @@ class GlobalMetaController:
                 reverse=True,
             )
 
-            for prof in eligible:
-                res_id = None
-                if reserve_capacity:
-                    res_id = self.dag.reserve_capacity_slot(
+            # First pass: try direct placement WITHOUT preemption to avoid unnecessary eviction churn
+            # Second pass (if req.allow_preemption): allow atomic preemption of strictly lower-priority Class A jobs
+            passes = (False, True) if (reserve_capacity and req.allow_preemption) else (False,)
+            for do_preempt in passes:
+                for prof in eligible:
+                    res_id = None
+                    evicted: list[dict[str, Any]] = []
+                    if reserve_capacity:
+                        res_id, evicted = self.dag.reserve_elastic_capacity(
+                            harness_id=prof.harness_id,
+                            profile_id=prof.profile_id,
+                            attempt_id=att_id,
+                            stage=req.stage,
+                            max_concurrency=prof.max_concurrency,
+                            ttl_s=ttl_s,
+                            priority=req.priority,
+                            preemptible=req.preemptible_job and prof.preemptible,
+                            allow_preemption=do_preempt,
+                            total_gpus=prof.gpu_count,
+                            required_gpus=req.required_gpus,
+                            total_vram_mib=prof.gpu_vram_mib,
+                            required_vram_mib=req.required_vram_mib,
+                            total_cpu_cores=prof.cpu_cores,
+                            required_cpu_cores=req.min_cpu_cores,
+                            exclusive_device_lock=prof.exclusive_device_lock,
+                            elasticity_class=prof.elasticity_class.value,
+                            orchestrator_id=req.orchestrator_id,
+                            topic_id=req.topic_id,
+                        )
+                        if res_id is None:
+                            continue
+                    return PlacementDecision(
+                        status=PlacementStatus.LEASED,
+                        requirement_digest=req_digest,
                         harness_id=prof.harness_id,
+                        endpoint_url=prof.endpoint_url,
                         profile_id=prof.profile_id,
+                        profile_version=prof.profile_version,
+                        reservation_id=res_id,
                         attempt_id=att_id,
-                        stage=req.stage,
-                        max_concurrency=prof.max_concurrency,
-                        ttl_s=ttl_s,
+                        public_key_hex=prof.public_key_hex,
+                        signer_key_id=prof.signer_key_id,
+                        key_version=prof.key_version,
+                        reason="MATCHED_WITH_PREEMPTION" if evicted else "MATCHED_APPROVED_CAPABILITY",
+                        elasticity_class=prof.elasticity_class.value,
+                        preempted_reservations=tuple(e["reservation_id"] for e in evicted),
+                        preempted_attempt_ids=tuple(e["attempt_id"] for e in evicted),
+                        preempted_execution_ids=tuple(e["execution_id"] for e in evicted if e.get("execution_id")),
+                        allocated_gpus=req.required_gpus,
+                        allocated_vram_mib=req.required_vram_mib,
                     )
-                    if res_id is None:
-                        continue
-                return PlacementDecision(
-                    status=PlacementStatus.LEASED,
-                    requirement_digest=req_digest,
-                    harness_id=prof.harness_id,
-                    endpoint_url=prof.endpoint_url,
-                    profile_id=prof.profile_id,
-                    profile_version=prof.profile_version,
-                    reservation_id=res_id,
-                    attempt_id=att_id,
-                    public_key_hex=prof.public_key_hex,
-                    signer_key_id=prof.signer_key_id,
-                    key_version=prof.key_version,
-                    reason="MATCHED_APPROVED_CAPABILITY",
-                )
 
+            all_non_fungible = all(
+                p.elasticity_class == ElasticityClass.NON_FUNGIBLE_EXCLUSIVE or p.exclusive_device_lock
+                for p in eligible
+            )
             return PlacementDecision(
-                status=PlacementStatus.WAITING_FOR_CAPACITY,
+                status=(
+                    PlacementStatus.WAITING_FOR_EXTERNAL_DEVICE
+                    if all_non_fungible
+                    else PlacementStatus.WAITING_FOR_CAPACITY
+                ),
                 requirement_digest=req_digest,
                 attempt_id=att_id,
                 profile_id=eligible[0].profile_id,
                 profile_version=eligible[0].profile_version,
-                reason=f"All {len(eligible)} matching approved profile(s) at max_concurrency",
+                elasticity_class=eligible[0].elasticity_class.value,
+                reason=(
+                    f"Exclusive Class B device(s) busy across {len(eligible)} matching profile(s)"
+                    if all_non_fungible
+                    else f"All {len(eligible)} matching approved profile(s) at capacity"
+                ),
+            )
+
+    def place_elastic_fanout_jobs(
+        self,
+        req: CapabilityRequirement,
+        max_workers: int = 4,
+        ttl_s: float = 300.0,
+    ) -> list[PlacementDecision]:
+        """Reserve up to `max_workers` distinct FUNGIBLE_ELASTIC UNTRUSTED_WORKER hosts for SeedKDF replicate fan-out.
+
+        Strictly excludes NON_FUNGIBLE_EXCLUSIVE (Class B) and SEALED_VERIFIER (Class C) profiles.
+        """
+        if req.trust_tier == "SEALED_VERIFIER" or max_workers <= 1:
+            return []
+        now = time.time()
+        decisions: list[PlacementDecision] = []
+        with self._lock:
+            eligible, _ = self._filter_eligible_profiles(req, now)
+            fanout_eligible = [
+                p for p in eligible
+                if p.elasticity_class == ElasticityClass.FUNGIBLE_ELASTIC
+                and p.supports_replicate_fanout
+                and not p.exclusive_device_lock
+            ]
+            # Prefer distinct physical remote endpoints; never mix inproc:// dev stubs with real remote hosts
+            remote_only = [p for p in fanout_eligible if not str(p.endpoint_url).startswith("inproc://")]
+            if remote_only:
+                fanout_eligible = remote_only
+            if len(fanout_eligible) < 2:
+                return []
+            # Deduplicate by distinct physical endpoint_url (and harness_id) so aliases of one host don't self-fanout
+            by_endpoint: dict[str, CapabilityProfile] = {}
+            for p in fanout_eligible:
+                ep_key = str(p.endpoint_url).rstrip("/")
+                if ep_key not in by_endpoint:
+                    by_endpoint[ep_key] = p
+            if len(by_endpoint) < 2:
+                return []
+            ranked = sorted(
+                by_endpoint.values(),
+                key=lambda p: (
+                    1 if "MEASURED_REAL" in p.evidence_modes else 0,
+                    max(0, p.max_concurrency - self.dag.get_host_utilization(p.harness_id)["active_slots"]),
+                    p.gpu_count,
+                    p.harness_id,
+                ),
+                reverse=True,
+            )
+            req_digest = sha256_hex(canonical_json_bytes({"fanout": req.vertical.value, "stage": req.stage}))
+            for prof in ranked[:max_workers]:
+                att_id = new_id("att_fo")
+                res_id, evicted = self.dag.reserve_elastic_capacity(
+                    harness_id=prof.harness_id,
+                    profile_id=prof.profile_id,
+                    attempt_id=att_id,
+                    stage=req.stage,
+                    max_concurrency=prof.max_concurrency,
+                    ttl_s=ttl_s,
+                    priority=req.priority,
+                    preemptible=False,
+                    allow_preemption=req.allow_preemption,
+                    total_gpus=prof.gpu_count,
+                    required_gpus=req.required_gpus,
+                    total_vram_mib=prof.gpu_vram_mib,
+                    required_vram_mib=req.required_vram_mib,
+                    total_cpu_cores=prof.cpu_cores,
+                    required_cpu_cores=req.min_cpu_cores,
+                    exclusive_device_lock=False,
+                    elasticity_class=prof.elasticity_class.value,
+                    orchestrator_id=req.orchestrator_id,
+                    topic_id=req.topic_id,
+                )
+                if res_id is None:
+                    continue
+                decisions.append(
+                    PlacementDecision(
+                        status=PlacementStatus.LEASED,
+                        requirement_digest=req_digest,
+                        harness_id=prof.harness_id,
+                        endpoint_url=prof.endpoint_url,
+                        profile_id=prof.profile_id,
+                        profile_version=prof.profile_version,
+                        reservation_id=res_id,
+                        attempt_id=att_id,
+                        public_key_hex=prof.public_key_hex,
+                        signer_key_id=prof.signer_key_id,
+                        key_version=prof.key_version,
+                        reason="MATCHED_FANOUT_WORKER",
+                        elasticity_class=prof.elasticity_class.value,
+                        preempted_reservations=tuple(e["reservation_id"] for e in evicted),
+                        preempted_attempt_ids=tuple(e["attempt_id"] for e in evicted),
+                        preempted_execution_ids=tuple(e["execution_id"] for e in evicted if e.get("execution_id")),
+                        allocated_gpus=req.required_gpus,
+                        allocated_vram_mib=req.required_vram_mib,
+                    )
+                )
+            if len(decisions) < 2:
+                # Roll back single reservation so caller falls back cleanly to standard single-host path
+                for d in decisions:
+                    if d.reservation_id:
+                        self.dag.release_capacity_slot(d.reservation_id)
+                return []
+            self.elastic_scheduler.record_fanout_dispatch()
+            return decisions
+
+    def compute_dsec_gpu_shift_plan(self) -> DSecGPUShiftPlan:
+        """Compute live DSec-style LLM-inference <-> Experiment-worker GPU allocation plan across Class A hosts."""
+        with self._lock:
+            return self.elastic_scheduler.compute_gpu_shift_plan(
+                enrolled_profiles=self.enrolled_profiles,
+                orchestrators=self.orchestrators,
             )
 
     def select_harness_for_job(
@@ -932,4 +1194,6 @@ class GlobalMetaController:
                 },
                 "dag_summary": self.dag.summary_stats(),
                 "lease_stats": self.leases.snapshot_stats(),
+                "elastic_scheduler": self.elastic_scheduler.snapshot(),
+                "dsec_gpu_shift_plan": self.compute_dsec_gpu_shift_plan().to_dict(),
             }

@@ -13,10 +13,12 @@ from GAIA_engine.models import (
     CapabilityRequirement,
     DomainVertical,
     Ed25519KeyPair,
+    ElasticityClass,
     EpistemicStatus,
     EvidenceClass,
     EvidenceMode,
     PlacementStatus,
+    StagePriority,
     TopicCluster,
     new_id,
     sha256_hex,
@@ -27,8 +29,12 @@ from GAIA_engine.UIE.materializer import LazyFrontierMaterializer
 from GAIA_engine.world_DAG.epistemic_dag import EpistemicDAG
 from GAIA_engine.world_DAG.lease_manager import LeaseManager
 from control_plane.category_orchestrators.orchestrator import CategoryOrchestrator
+from control_plane.elastic_scaling_rule.elastic_scheduler import (
+    merge_fanout_chunk_results,
+    partition_replicates,
+)
 from control_plane.meta_controller.meta_controller import GlobalMetaController
-from CV_execution_harness.contracts import TrustTier
+from CV_execution_harness.contracts import HarnessRunResult, TrustTier
 from CV_execution_harness.gateway import (
     CrossVerticalExecutionHarness,
     RemoteExecutionHarnessClient,
@@ -68,6 +74,8 @@ class FleetRoutingHarnessClient:
         self.production_strict = production_strict
         self._remote_clients: dict[str, RemoteExecutionHarnessClient] = {}
         self._run_to_client: dict[str, Any] = {}
+        # Fan-out merged runs map merged_run_id -> (merged_run, list[(chunk_client, chunk_run)], aggregate_sig)
+        self._fanout_merged_runs: dict[str, tuple[HarnessRunResult, list[tuple[Any, HarnessRunResult]], str]] = {}
 
     def _get_or_create_remote(self, node: dict[str, Any]) -> RemoteExecutionHarnessClient:
         hid = node["harness_id"]
@@ -85,6 +93,24 @@ class FleetRoutingHarnessClient:
             existing.trusted_public_key_bytes = bytes.fromhex(pub_hex)
         return existing
 
+    def _client_for_harness_id(self, harness_id: str, is_sealed: bool) -> Any:
+        node = self.gmc.connected_harnesses.get(harness_id)
+        if node is not None and not str(node["endpoint_url"]).startswith("inproc://"):
+            return self._get_or_create_remote(node)
+        return self.fallback_verifier if is_sealed else self.fallback_worker
+
+    async def _cancel_evicted_executions(self, harness_id: str, exec_ids: tuple[str, ...]) -> None:
+        if not exec_ids:
+            return
+        client = self._client_for_harness_id(harness_id, is_sealed=False)
+        for eid in exec_ids:
+            if not eid:
+                continue
+            if hasattr(client, "cancel_execution_async"):
+                await client.cancel_execution_async(eid)
+            elif hasattr(client, "cancel_execution"):
+                client.cancel_execution(eid)
+
     def _resolve_target(
         self,
         vertical: str,
@@ -92,9 +118,25 @@ class FleetRoutingHarnessClient:
         caller_role: str,
         profile_id: str = "",
         require_measured: bool = False,
-    ) -> tuple[Any, str | None]:
+        priority: int | None = None,
+        allow_preemption: bool | None = None,
+        preemptible_job: bool = False,
+        required_gpus: int = 0,
+        required_vram_mib: int = 0,
+        orchestrator_id: str = "",
+        topic_id: str = "",
+    ) -> tuple[Any, str | None, str | None, tuple[str, ...]]:
         is_sealed = stage in ("VERIFIER_SEALED", "REBASE_HEAD_TO_HEAD") or caller_role == "verifier"
         tier = TrustTier.SEALED_VERIFIER.value if is_sealed else TrustTier.UNTRUSTED_WORKER.value
+        if priority is None:
+            if is_sealed:
+                priority = int(StagePriority.P1_SEALED_VERIFY)
+            elif stage in ("FULL_SET", "ABLATION") or caller_role == "finisher":
+                priority = int(StagePriority.P2_FINISHER_OR_FLOOR)
+            else:
+                priority = int(StagePriority.P4_BACKFILL_SCOUT if preemptible_job else StagePriority.P3_NORMAL_SCOUT)
+        if allow_preemption is None:
+            allow_preemption = (not is_sealed) and (priority <= int(StagePriority.P3_NORMAL_SCOUT))
         placement = self.gmc.place_stage_job(
             CapabilityRequirement(
                 vertical=DomainVertical(vertical),
@@ -102,15 +144,32 @@ class FleetRoutingHarnessClient:
                 stage=stage,
                 profile_id=profile_id,
                 require_measured=require_measured or self.production_strict,
+                priority=priority,
+                allow_preemption=allow_preemption,
+                preemptible_job=preemptible_job and (not is_sealed),
+                required_gpus=required_gpus,
+                required_vram_mib=required_vram_mib,
+                orchestrator_id=orchestrator_id,
+                topic_id=topic_id,
             ),
             reserve_capacity=True,
         )
         if placement.status == PlacementStatus.LEASED and placement.harness_id:
             node = self.gmc.connected_harnesses.get(placement.harness_id)
             if node is not None and not str(node["endpoint_url"]).startswith("inproc://"):
-                return self._get_or_create_remote(node), placement.reservation_id
+                return (
+                    self._get_or_create_remote(node),
+                    placement.reservation_id,
+                    placement.harness_id,
+                    placement.preempted_execution_ids,
+                )
             if not self.production_strict:
-                return (self.fallback_verifier if is_sealed else self.fallback_worker), placement.reservation_id
+                return (
+                    (self.fallback_verifier if is_sealed else self.fallback_worker),
+                    placement.reservation_id,
+                    placement.harness_id,
+                    placement.preempted_execution_ids,
+                )
             # In production_strict mode, inproc:// embedded harnesses are strictly prohibited!
             if placement.reservation_id:
                 self.gmc.dag.release_capacity_slot(placement.reservation_id)
@@ -120,7 +179,7 @@ class FleetRoutingHarnessClient:
 
         if self.production_strict:
             raise CapabilityMismatchError(f"{placement.status.value}: {placement.reason}")
-        return (self.fallback_verifier if is_sealed else self.fallback_worker), None
+        return (self.fallback_verifier if is_sealed else self.fallback_worker), None, None, ()
 
     async def execute(
         self,
@@ -138,8 +197,145 @@ class FleetRoutingHarnessClient:
         experiment_salt: str = "",
         replicate_start_idx: int = 0,
         profile_id: str = "",
+        priority: int | None = None,
+        allow_preemption: bool | None = None,
+        preemptible_job: bool = False,
+        required_gpus: int = 0,
+        required_vram_mib: int = 0,
+        enable_replicate_fanout: bool = True,
+        max_fanout_workers: int = 4,
+        orchestrator_id: str = "",
+        topic_id: str = "",
     ) -> Any:
-        client, cap_res_id = self._resolve_target(vertical, stage, caller_role, profile_id=profile_id)
+        is_sealed = stage in ("VERIFIER_SEALED", "REBASE_HEAD_TO_HEAD") or caller_role == "verifier"
+
+        # Elastic SeedKDF Replicate Fan-Out across >= 2 eligible Class A FUNGIBLE_ELASTIC workers
+        if (
+            enable_replicate_fanout
+            and not is_sealed
+            and stage in ("FULL_SET", "ABLATION")
+            and replicates >= 6
+            and max_fanout_workers >= 2
+        ):
+            eff_prio = priority if priority is not None else int(StagePriority.P2_FINISHER_OR_FLOOR)
+            fanout_placements = self.gmc.place_elastic_fanout_jobs(
+                CapabilityRequirement(
+                    vertical=DomainVertical(vertical),
+                    trust_tier=TrustTier.UNTRUSTED_WORKER.value,
+                    stage=stage,
+                    profile_id=profile_id,
+                    require_measured=self.production_strict,
+                    priority=eff_prio,
+                    allow_preemption=True if allow_preemption is None else allow_preemption,
+                    required_gpus=required_gpus,
+                    required_vram_mib=required_vram_mib,
+                    orchestrator_id=orchestrator_id,
+                    topic_id=topic_id,
+                ),
+                max_workers=max_fanout_workers,
+            )
+            if len(fanout_placements) >= 2:
+                chunks = partition_replicates(
+                    total_replicates=replicates,
+                    worker_count=len(fanout_placements),
+                    replicate_start_idx=replicate_start_idx,
+                    min_chunk_size=2,
+                )
+                # Release any unused extra placements if chunks < fanout_placements
+                for extra in fanout_placements[len(chunks) :]:
+                    if extra.reservation_id:
+                        self.gmc.dag.release_capacity_slot(extra.reservation_id)
+                active_placements = fanout_placements[: len(chunks)]
+
+                async def _run_chunk(pl: Any, c_start: int, c_count: int) -> tuple[int, Any, HarnessRunResult]:
+                    if pl.harness_id and pl.preempted_execution_ids:
+                        await self._cancel_evicted_executions(pl.harness_id, pl.preempted_execution_ids)
+                    cli = self._client_for_harness_id(pl.harness_id or "", is_sealed=False)
+                    try:
+                        run_c = await cli.execute(
+                            charter_id=charter_id,
+                            contract_id=contract_id,
+                            stage=stage,
+                            baseline_hash=baseline_hash,
+                            intervention_patch=intervention_patch,
+                            replicates=c_count,
+                            lease_id=lease_id,
+                            fencing_token=fencing_token,
+                            vertical=vertical,
+                            caller_role=caller_role,
+                            candidate_artifact_hash=candidate_artifact_hash,
+                            experiment_salt=experiment_salt,
+                            replicate_start_idx=c_start,
+                        )
+                        self._run_to_client[run_c.run_id] = cli
+                        return c_start, cli, run_c
+                    finally:
+                        if pl.reservation_id:
+                            self.gmc.dag.release_capacity_slot(pl.reservation_id)
+
+                raw_chunks = await asyncio.gather(
+                    *[_run_chunk(pl, cs, cc) for pl, (cs, cc) in zip(active_placements, chunks)]
+                )
+                ordered_triples = sorted(raw_chunks, key=lambda t: t[0])
+                merged = merge_fanout_chunk_results([(cs, rc) for cs, _, rc in ordered_triples])
+                first_run = ordered_triples[0][2]
+                merged_run_id = new_id("run")
+                agg_sig = sha256_hex(
+                    "|".join(
+                        f"{rc.run_id}:{rc.harness_signature}:{rc.ordered_observations_digest}"
+                        for _, _, rc in ordered_triples
+                    )
+                )
+                merged_run = HarnessRunResult(
+                    run_id=merged_run_id,
+                    stage=first_run.stage,
+                    status=merged["status"],
+                    artifact_hash=first_run.artifact_hash,
+                    parent_artifact_hashes=first_run.parent_artifact_hashes,
+                    metric_series=merged["metric_series"],
+                    mean_gain=merged["mean_gain"],
+                    se_gain=merged["se_gain"],
+                    resource_vector=merged["resource_vector"],
+                    invariants_passed=merged["invariants_passed"],
+                    invariant_details=merged["invariant_details"],
+                    truncated_stderr=merged["truncated_stderr"],
+                    cost_credits=merged["cost_credits"],
+                    harness_signature=agg_sig,
+                    ood_series=merged["ood_series"],
+                    surrogate_series=merged["surrogate_series"],
+                    surrogate_indep_mean=merged["surrogate_indep_mean"],
+                    plate_controls=merged["plate_controls"],
+                    quantile_indicators=merged["quantile_indicators"],
+                    evidence_mode=first_run.evidence_mode,
+                    evidence_class=first_run.evidence_class,
+                    executor_id=",".join(rc.executor_id for _, _, rc in ordered_triples),
+                    profile_id=first_run.profile_id,
+                    profile_version=first_run.profile_version,
+                    signer_key_id="fanout_multi_ed25519",
+                    ordered_observations_digest=merged["ordered_observations_digest"],
+                )
+                self._fanout_merged_runs[merged_run_id] = (
+                    merged_run,
+                    [(cli, rc) for _, cli, rc in ordered_triples],
+                    agg_sig,
+                )
+                return merged_run
+
+        client, cap_res_id, harness_id, evicted_eids = self._resolve_target(
+            vertical,
+            stage,
+            caller_role,
+            profile_id=profile_id,
+            priority=priority,
+            allow_preemption=allow_preemption,
+            preemptible_job=preemptible_job,
+            required_gpus=required_gpus,
+            required_vram_mib=required_vram_mib,
+            orchestrator_id=orchestrator_id,
+            topic_id=topic_id,
+        )
+        if harness_id and evicted_eids:
+            await self._cancel_evicted_executions(harness_id, evicted_eids)
         try:
             run = await client.execute(
                 charter_id=charter_id,
@@ -156,6 +352,8 @@ class FleetRoutingHarnessClient:
                 experiment_salt=experiment_salt,
                 replicate_start_idx=replicate_start_idx,
             )
+            if cap_res_id:
+                self.gmc.dag.bind_reservation_execution(cap_res_id, run.run_id)
             self._run_to_client[run.run_id] = client
             return run
         finally:
@@ -182,6 +380,27 @@ class FleetRoutingHarnessClient:
         return run
 
     def verify_signature(self, run_id: str, metric_key: str, value: str, sig: str) -> bool:
+        if run_id in self._fanout_merged_runs:
+            merged_run, chunk_pairs, expected_agg_sig = self._fanout_merged_runs[run_id]
+            if sig != expected_agg_sig:
+                return False
+            # Cryptographically verify EVERY underlying chunk's Ed25519 DSSE signature
+            for cli, rc in chunk_pairs:
+                if not cli.verify_signature(rc.run_id, "mean_gain", f"{rc.mean_gain:.6f}", rc.harness_signature):
+                    return False
+            # Verify the rendered metric matches the verified merged value
+            expected_map = {
+                "mean_gain": merged_run.mean_gain,
+                "se_gain": merged_run.se_gain,
+                "replicates": float(len(merged_run.metric_series)),
+                "ncu": float(merged_run.resource_vector.get("ncu", merged_run.cost_credits)),
+            }
+            if metric_key in expected_map:
+                try:
+                    return abs(float(value) - expected_map[metric_key]) <= 1e-4
+                except Exception:
+                    return False
+            return True
         client = self._run_to_client.get(run_id)
         if client is not None:
             return bool(client.verify_signature(run_id, metric_key, value, sig))
@@ -880,10 +1099,36 @@ class MetaControllerHTTPServer:
                     cpu_cores=int(body.get("cpu_cores", 4)),
                     max_concurrency=int(body.get("max_concurrency", 4)),
                     data_policy_id=str(body.get("data_policy_id", "public-benchmark-v1")),
+                    elasticity_class=body.get("elasticity_class"),
+                    gpu_count=int(body.get("gpu_count", 0)),
+                    gpu_vram_mib=int(body.get("gpu_vram_mib", 0)),
+                    exclusive_device_lock=body.get("exclusive_device_lock"),
                 )
             except PermissionError as exc:
                 return web.json_response({"error": str(exc)}, status=403)
             return web.json_response({"registered": True, "harness": info})
+
+        async def handle_harness_heartbeat(req: Any) -> Any:
+            if not self._check_auth(req):
+                return web.json_response({"error": "UNAUTHORIZED"}, status=401)
+            body = await req.json()
+            ok = self.cluster.gmc.heartbeat_harness_node(
+                harness_id=body["harness_id"],
+                ready=bool(body.get("ready", True)),
+                ttl_s=float(body["ttl_s"]) if body.get("ttl_s") is not None else None,
+                free_gpus=int(body["free_gpus"]) if body.get("free_gpus") is not None else None,
+                free_vram_mib=int(body["free_vram_mib"]) if body.get("free_vram_mib") is not None else None,
+            )
+            return web.json_response({"ok": ok, "harness_id": body["harness_id"]})
+
+        async def handle_elastic_status(_req: Any) -> Any:
+            return web.json_response(
+                {
+                    "elastic_scheduler": self.cluster.gmc.elastic_scheduler.snapshot(),
+                    "dsec_gpu_shift_plan": self.cluster.gmc.compute_dsec_gpu_shift_plan().to_dict(),
+                    "active_reservations": self.cluster.dag.list_active_reservations(),
+                }
+            )
 
         async def handle_preflight_check(req: Any) -> Any:
             """Strict fail-closed Pre-Flight Gate for ALL roles (zero verifier exemption!)."""
@@ -967,9 +1212,11 @@ class MetaControllerHTTPServer:
             )
 
         app.router.add_get("/v1/status", handle_status)
+        app.router.add_get("/v1/elastic/status", handle_elastic_status)
         app.router.add_post("/v1/directives", handle_directive)
         app.router.add_post("/v1/orchestrators", handle_spawn_orchestrator)
         app.router.add_post("/v1/harnesses/register", handle_register_harness)
+        app.router.add_post("/v1/harnesses/heartbeat", handle_harness_heartbeat)
         app.router.add_post("/v1/preflight/check", handle_preflight_check)
         app.router.add_get("/v1/dag/claims", handle_claims)
         return app
